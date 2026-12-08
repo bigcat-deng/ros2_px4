@@ -1,0 +1,41 @@
+# ==============================================================================
+# mission.yaml — 本轮抽签注入配置（UC-07 §1.3 前置条件 3 / O-Q4）
+# ------------------------------------------------------------------------------
+# 作用：随 START 注入 B，供 judge_qr() 做有效性校验。
+#   · valid_targets：编号 ∈ 此集合才继续判定
+#   · delivery_target：全轮仅 1 个为真，必须 ∈ valid_targets
+#   · 其余为干扰目标：B 只记日志，不上报（UC-07 E3）
+# 状态：教学示例抽签 —— 真实抽签由组委会现场抽取，注入路径 O-Q4 待拍板。
+# 这是样例值，不是已拍板结论；演示「改这里 → 判定结果变」，体现参数进配置。
+# ==============================================================================
+schema_version: 1
+mission_id: LAB-DEMO-001
+note: 教学示例抽签；真实抽签随 START 注入 B（O-Q4 待拍板）
+
+draw:
+  valid_targets: [target_02, target_04, target_05]   # 3 个有效目标
+  delivery_target: target_04                        # 1 个配送目标（∈ valid_targets）
+  distractors: [target_01, target_03, target_06]    # 干扰：仅记日志，不上报
+
+frame_id: map               # 与 field.yaml 同基准
+
+# ---- 判定规则（UC-07 基本流 5.1–5.3，供 TODO4 judge_qr）----
+judgement:
+  owner: B                  # 判定只在 B 落笔一次；C 不复核、A 不复核
+  order: [in_valid_targets, eq_delivery_target]
+  distractor_action: log_only   # E3：不上报
+  field_id_map: field.yaml  # target_id → map(x,y) 查表源
+
+# ---- 目标 map 坐标（由 field.yaml.qr_targets 提供，此处内联便于 TODO4 查表）----
+target_map_xy:
+  target_01: {x: 6.3043, y: 6.0500}
+  target_02: {x: -2.8642, y: 5.3995}
+  target_03: {x: 4.3331, y: 0.6206}
+  target_04: {x: -7.5420, y: -1.8900}
+  target_05: {x: 7.1937, y: -4.6209}
+  target_06: {x: -2.9058, y: -6.6310}
+
+# ---- 待确认项（不填值）----
+open_items:
+  - {id: O-Q4, item: "抽签注入路径（随 START / 独立文件 / topic）", value: null}
+  - {id: Q-5, item: "置信度阈值 / 连续失败 N 次阈值", value: null}

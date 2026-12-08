@@ -1,0 +1,95 @@
+<?xml version="1.0" ?>
+<!-- Pink flowering tree + oak tree demo world for gz-sim / Gazebo Classic.
+     Models resolve via model:// when GZ_SIM_RESOURCE_PATH or GAZEBO_MODEL_PATH
+     includes this repo's models/ directory (see scripts/setup_gazebo_paths.sh). -->
+<sdf version="1.8">
+  <world name="pink_oak_trees">
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-6 2.3e-5 -4.2e-5</magnetic_field>
+    <atmosphere type="adiabatic"/>
+
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin
+      filename="gz-sim-physics-system"
+      name="gz::sim::systems::Physics">
+    </plugin>
+    <plugin
+      filename="gz-sim-user-commands-system"
+      name="gz::sim::systems::UserCommands">
+    </plugin>
+    <plugin
+      filename="gz-sim-scene-broadcaster-system"
+      name="gz::sim::systems::SceneBroadcaster">
+    </plugin>
+    <plugin
+      filename="gz-sim-sensors-system"
+      name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <light type="directional" name="sun">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.95 0.9 0.85 1</diffuse>
+      <specular>0.4 0.4 0.35 1</specular>
+      <attenuation>
+        <range>1000</range>
+        <constant>0.9</constant>
+        <linear>0.01</linear>
+        <quadratic>0.001</quadratic>
+      </attenuation>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+          <material>
+            <ambient>0.35 0.45 0.28 1</ambient>
+            <diffuse>0.45 0.55 0.35 1</diffuse>
+            <specular>0.05 0.05 0.05 1</specular>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Pink flowering tree west of origin -->
+    <include>
+      <uri>model://pink_tree</uri>
+      <name>pink_tree_1</name>
+      <pose>-6 0 0 0 0 0.4</pose>
+    </include>
+
+    <!-- Oak tree east of origin; clear spacing so canopies do not overlap -->
+    <include>
+      <uri>model://oak_tree</uri>
+      <name>oak_tree_1</name>
+      <pose>6 0 0 0 0 -0.3</pose>
+    </include>
+
+    <gui fullscreen="0">
+      <camera name="user_camera">
+        <pose>-2 -18 8 0 0.35 1.45</pose>
+      </camera>
+    </gui>
+  </world>
+</sdf>

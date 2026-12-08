@@ -1,0 +1,6 @@
+# 在 ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+# 的 px4_add_romfs_files( ... ) 列表末尾、闭合括号之前加入：
+
+	# [22000, 22999] Reserve for custom models
+	22000_gz_x500_depth_lidar_down
+	22001_gz_x500_lidar_down_cam_down

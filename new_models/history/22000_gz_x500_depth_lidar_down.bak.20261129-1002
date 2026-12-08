@@ -1,0 +1,10 @@
+#!/bin/sh
+#
+# @name Gazebo x500 depth lidar down
+#
+# @type Quadrotor
+#
+
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=x500_depth_lidar_down}
+
+. ${R}etc/init.d-posix/airframes/4002_gz_x500_depth

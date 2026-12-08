@@ -1,0 +1,25 @@
+<?xml version="1.0" ?>
+<!-- Gazebo Classic world with pink + oak trees.
+     Requires GAZEBO_MODEL_PATH to include this repo's models/ directory. -->
+<sdf version="1.6">
+  <world name="pink_oak_trees_classic">
+    <include>
+      <uri>model://sun</uri>
+    </include>
+    <include>
+      <uri>model://ground_plane</uri>
+    </include>
+
+    <include>
+      <uri>model://pink_tree</uri>
+      <name>pink_tree_1</name>
+      <pose>-6 0 0 0 0 0.4</pose>
+    </include>
+
+    <include>
+      <uri>model://oak_tree</uri>
+      <name>oak_tree_1</name>
+      <pose>6 0 0 0 0 -0.3</pose>
+    </include>
+  </world>
+</sdf>

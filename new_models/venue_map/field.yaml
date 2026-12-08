@@ -1,0 +1,96 @@
+# ==============================================================================
+# field.yaml — 预定义场地坐标系（UC-07 §4 方案 A）
+# ------------------------------------------------------------------------------
+# 作用：解开「地图依赖识别、识别依赖地图」的循环。
+#   · B 用机载位姿把二维码直接投影到本文件定义的 map 系，得 (x, y)；
+#   · C 建图（UC-08）只填占据格，不重定义原点/轴向；两者共用同一基准。
+# 来源：venue_map/baffle_table.json（由 generate_venue_25.py 从场地示意图数字化）。
+# 状态：可开发基线；原点/轴向/场地口径为教案约定，未拍板项见 open_items。
+# ==============================================================================
+schema_version: 1
+field_id: venue_25
+
+# ---- 坐标基准（方案 A）----
+reference_frame:
+  frame_id: map
+  convention: ENU            # +X 东 / +Y 北 / +Z 天
+  origin_xy: [0.0, 0.0]      # 任务区（黄框）中心 = 世界原点
+  origin_z: 0.0              # 地面
+  yaw_zero: 0.0              # +X 方向为 yaw=0，逆时针为正
+  authority: B 直接投影，C 建图不重定义   # 与 UC-06/07/08 同基准
+
+# ---- 场地边界（m，map 系）----
+field:
+  task_area: {xmin: -12.500, xmax: 12.500, ymin: -12.500, ymax: 12.500, side_m: 25.0}
+  safety_area: {xmin: -20.699, xmax: 20.636, ymin: -18.786, ymax: 18.434}
+
+# ---- 出发号位中心（m）----
+pads:
+  pad1: {x: -0.1668, y: 15.9526, outer_m: 3.367}
+  pad2: {x: 17.0721, y: 1.7252, outer_m: 3.415}
+  pad3: {x: 0.6394, y: -16.2962, outer_m: 3.367}
+  pad4: {x: -17.3820, y: 0.0179, outer_m: 3.367}
+
+spawn: {x: -0.1668, y: 15.9526, z: 0.20, yaw_rad: -1.570796, note: '1号位中心，机头朝南/-Y'}
+
+# ---- 挡板（障碍物，28 块；与 baffle_table.csv/json 同源，供 UC-08 建图 / 第2课消费）----
+# 几何：中心 (x,y)、长度沿局部 x、厚度沿局部 y、绕 z 旋转 yaw_rad、高 height_m
+baffles:
+  - {id: baffle_01, x: -9.843, y: 10.521, length: 1.992, thickness: 0.12, yaw_rad: -0.87780, height: 1.8}
+  - {id: baffle_02, x: 10.053, y: 10.545, length: 2.703, thickness: 0.16, yaw_rad: 0.00202, height: 2.2}
+  - {id: baffle_03, x: -6.849, y: 10.119, length: 3.228, thickness: 0.10, yaw_rad: 1.55999, height: 3.0}
+  - {id: baffle_04, x: 0.550, y: 9.884, length: 3.988, thickness: 0.18, yaw_rad: -1.53102, height: 1.2}
+  - {id: baffle_05, x: 6.878, y: 9.471, length: 3.372, thickness: 0.14, yaw_rad: -0.80932, height: 2.6}
+  - {id: baffle_06, x: -9.130, y: 8.604, length: 4.933, thickness: 0.20, yaw_rad: 0.00395, height: 1.5}
+  - {id: baffle_07, x: 9.342, y: 8.295, length: 3.572, thickness: 0.12, yaw_rad: -0.07190, height: 2.0}
+  - {id: baffle_08, x: 1.653, y: 7.581, length: 4.935, thickness: 0.16, yaw_rad: -0.42846, height: 2.8}
+  - {id: baffle_09, x: -6.298, y: 6.126, length: 7.439, thickness: 0.18, yaw_rad: 0.32936, height: 1.4}
+  - {id: baffle_10, x: -5.091, y: 5.250, length: 2.723, thickness: 0.10, yaw_rad: -1.29057, height: 2.4}
+  - {id: baffle_11, x: 4.024, y: 5.324, length: 4.632, thickness: 0.14, yaw_rad: -1.39382, height: 3.0}
+  - {id: baffle_12, x: 0.692, y: 4.482, length: 2.234, thickness: 0.20, yaw_rad: 1.25347, height: 1.6}
+  - {id: baffle_13, x: -6.829, y: 3.170, length: 2.052, thickness: 0.12, yaw_rad: -1.51514, height: 2.2}
+  - {id: baffle_14, x: 8.214, y: 3.199, length: 3.298, thickness: 0.16, yaw_rad: 1.27904, height: 1.0}
+  - {id: baffle_15, x: -7.083, y: 0.866, length: 6.732, thickness: 0.10, yaw_rad: -0.41339, height: 2.7}
+  - {id: baffle_16, x: 8.954, y: 0.177, length: 5.387, thickness: 0.18, yaw_rad: 0.44736, height: 1.3}
+  - {id: baffle_17, x: -0.286, y: -0.173, length: 3.558, thickness: 0.14, yaw_rad: 0.00500, height: 2.0}
+  - {id: baffle_18, x: 1.961, y: -0.641, length: 7.128, thickness: 0.20, yaw_rad: -0.76789, height: 2.9}
+  - {id: baffle_19, x: 0.108, y: -1.886, length: 4.019, thickness: 0.12, yaw_rad: 0.85576, height: 1.7}
+  - {id: baffle_20, x: -9.939, y: -2.425, length: 2.894, thickness: 0.16, yaw_rad: 1.56392, height: 2.5}
+  - {id: baffle_21, x: 9.653, y: -4.369, length: 4.411, thickness: 0.18, yaw_rad: -1.57005, height: 1.1}
+  - {id: baffle_22, x: -5.962, y: -4.954, length: 2.744, thickness: 0.10, yaw_rad: 0.57035, height: 1.9}
+  - {id: baffle_23, x: -7.194, y: -5.489, length: 5.180, thickness: 0.14, yaw_rad: -0.71237, height: 2.6}
+  - {id: baffle_24, x: 1.045, y: -6.429, length: 3.948, thickness: 0.20, yaw_rad: 0.89777, height: 1.4}
+  - {id: baffle_25, x: 3.981, y: -7.024, length: 3.203, thickness: 0.12, yaw_rad: 1.13785, height: 2.3}
+  - {id: baffle_26, x: 7.748, y: -8.309, length: 4.871, thickness: 0.16, yaw_rad: -0.82635, height: 1.6}
+  - {id: baffle_27, x: -7.494, y: -10.321, length: 5.738, thickness: 0.10, yaw_rad: 0.00043, height: 2.8}
+  - {id: baffle_28, x: 3.698, y: -10.657, length: 4.126, thickness: 0.18, yaw_rad: 0.00090, height: 1.2}
+
+# ---- 地面二维码点位（6 个；marker_0N ↔ target_0N，1×1 m 面朝上）----
+qr_targets:
+  - {marker: marker_01, target_id: target_01, x: 6.3043, y: 6.0500, size_m: 1.0}
+  - {marker: marker_02, target_id: target_02, x: -2.8642, y: 5.3995, size_m: 1.0}
+  - {marker: marker_03, target_id: target_03, x: 4.3331, y: 0.6206, size_m: 1.0}
+  - {marker: marker_04, target_id: target_04, x: -7.5420, y: -1.8900, size_m: 1.0}
+  - {marker: marker_05, target_id: target_05, x: 7.1937, y: -4.6209, size_m: 1.0}
+  - {marker: marker_06, target_id: target_06, x: -2.9058, y: -6.6310, size_m: 1.0}
+
+# ---- 航线参数（UC-05 §1.3 / UC-09 段 I；供 TODO1 generate_lawnmower 读取）----
+route:
+  pattern: lawnmower            # 弓字形
+  altitude_m: 5.0               # 锁定 5 m（UC-05 前置条件）
+  edge_length_m: 25.0           # 单边 25 m
+  points_per_edge: 5            # 每条平行边 5 个悬停点（≠全程 5 点）
+  parallel_edges: null          # TODO：平行边条数未定
+  endpoint_convention: null     # TODO：端点/奇偶边口径未定
+  spawn_wp: first               # 首点为起飞点
+  landing_zone: null            # TODO：降落区位置 R-Q7 未定
+
+# ---- 待确认项（不填值；与 UC-07 §8 / 第一课复盘卡一致）----
+open_items:
+  - {id: F-1, item: "弓字形平行边条数", value: null}
+  - {id: F-2, item: "奇偶边端点口径（点距约 5 m）", value: null}
+  - {id: F-3, item: "每点悬停时长", value: null}
+  - {id: F-4, item: "3D LiDAR FoV / 型号", value: null}
+  - {id: F-5, item: "二维码样张尺寸（组委会发布）", value: null}
+  - {id: F-6, item: "map 坐标误差上界（从 Ø2 m 反推，UC-04）", value: null}
+  - {id: F-7, item: "原点/轴向/场地口径是否需组委会确认", value: null}
