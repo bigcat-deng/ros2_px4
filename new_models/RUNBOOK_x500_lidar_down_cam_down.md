@@ -264,4 +264,20 @@ new_models/
 - `venue_map/mission.yaml`：本轮抽签（教学示例值）。`draw.valid_targets`（3 个有效）、`draw.delivery_target`（1 个配送）、`draw.distractors`（干扰）。供 `judge_qr()` 做有效性校验；真实抽签随 START 注入，注入路径 O-Q4 待拍板——**教学示例不是结论**。
 - 两者均为 `field.yaml / mission.yaml 只读不改` 的脚手架输入，学生只填 TODO 函数体；待确认项在文件末尾 `open_items` 中标为 `null`，不得猜值。
 
-本方案止于：**仿真传感器可用 + RViz 能看下视图像**。二维码解码节点（OpenCV/ZBar 等）未包含，需另接 `/camera/down/image`；抽签注入、map 基准消费属第一课业务栈，见 `field.yaml` / `mission.yaml`。
+### 7.2 P2b 识码（另接）
+
+图像桥与 UC-07 最小识码已落在仓库 `p2b_qr/`（加性手桥，不改仅雷达 `ros2_bridge` 默认路径）：
+
+```bash
+# 终端 A：固化手桥 → /camera/down/image
+bash ../p2b_qr/scripts/bridge_down_cam.sh
+
+# 终端 B：识码节点 → /uc07/confirmed_target
+bash ../p2b_qr/scripts/start_qr_recognize.sh
+
+# 离线静态图冒烟（无需仿真）
+bash ../p2b_qr/scripts/smoke_static_qr.sh
+```
+
+详见 `p2b_qr/README.md` 与 Project 文档 `docs/p2b-qr-recognition.md`。  
+抽签注入、mission 有效目标过滤仍属后续接线；本片只发**已确认** `target_0N`。

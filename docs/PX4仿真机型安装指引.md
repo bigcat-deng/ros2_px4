@@ -185,6 +185,14 @@ gz topic -l | grep 'sensor/camera/image'
 
 ### 7.2 桥到 ROS 2
 
+推荐用仓库固化脚本（自动找 `sensor/camera/image`，加性、不碰仅雷达栈）：
+
+```bash
+bash p2b_qr/scripts/bridge_down_cam.sh
+```
+
+或手写：
+
 ```bash
 source /opt/ros/jazzy/setup.bash   # 按本机 ROS 发行版调整
 GZ_IMG=$(gz topic -l | grep 'sensor/camera/image$' | head -1)
@@ -192,6 +200,12 @@ GZ_IMG=$(gz topic -l | grep 'sensor/camera/image$' | head -1)
 ros2 run ros_gz_bridge parameter_bridge \
   "${GZ_IMG}@sensor_msgs/msg/Image[gz.msgs.Image" \
   --ros-args -r "${GZ_IMG}:=/camera/down/image"
+```
+
+识码节点（订 `/camera/down/image`，发 `/uc07/confirmed_target`）：
+
+```bash
+bash p2b_qr/scripts/start_qr_recognize.sh
 ```
 
 ### 7.3 RViz2

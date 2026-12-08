@@ -1,0 +1,10 @@
+# venue_25 ground QR priors (ENU map frame). From ground-qr-only.md.
+# Used only after plaintext decode succeeds; NOT vision pose estimation.
+frame_id: map
+targets:
+  target_01: {x: 6.3043, y: 6.0500, z: 0.015}
+  target_02: {x: -2.8642, y: 5.3995, z: 0.015}
+  target_03: {x: 4.3331, y: 0.6206, z: 0.015}
+  target_04: {x: -7.5420, y: -1.8900, z: 0.015}
+  target_05: {x: 7.1937, y: -4.6209, z: 0.015}
+  target_06: {x: -2.9058, y: -6.6310, z: 0.015}
