@@ -5,7 +5,7 @@
 #   2) After ros2_bridge: bridge_down_cam.sh → /camera/down/image
 #   3) Start p2b_qr recognizer → /uc07/detection + /uc07/confirmed_target
 # Does NOT replace start_all.sh (lidar-only path stays intact).
-# Stop with: ~/venue_map/scripts/stop_all.sh
+# Stop with: ~/venue_map/scripts/stop_all2.sh  (or stop_all.sh)
 #
 # Order: PX4+Gazebo(cam) → MicroXRCEAgent → ros2_bridge → down-cam bridge →
 #        QR recognize → UGV → sitrep → dispatch → UC-08 P3 → UGV Nav2/P4/P5.
@@ -22,7 +22,7 @@ WORLD_NAME="venue_25"
 PX4_TARGET="${PX4_TARGET:-gz_x500_lidar_down_cam_down_venue_25}"
 PX4_READY_TIMEOUT_SEC="${PX4_READY_TIMEOUT_SEC:-180}"
 CAM_READY_TIMEOUT_SEC="${CAM_READY_TIMEOUT_SEC:-60}"
-SITREP_URL="${SITREP_URL:-http://192.168.3.13:8091/}"
+SITREP_URL="${SITREP_URL:-http://10.63.29.147:8091/}"
 # Where p2b_qr scripts live (bridge + recognize). Override with P2B_QR_ROOT.
 P2B_QR_ROOT="${P2B_QR_ROOT:-}"
 
@@ -77,7 +77,7 @@ wait_px4_ready() {
       echo
       echo "PX4 reported: server already running (lock conflict)."
       echo "Run stop first, then retry:"
-      echo "  ${VENUE_ROOT}/scripts/stop_all.sh"
+      echo "  ${VENUE_ROOT}/scripts/stop_all2.sh"
       echo "  ${VENUE_ROOT}/scripts/start_all2.sh"
       return 1
     fi
@@ -154,7 +154,7 @@ if px4_or_gz_running; then
   echo
   echo "PX4 / Gazebo already running (or /tmp/px4_lock-0 present)."
   echo "Refuse to start a second SITL. Run stop first:"
-  echo "  ${VENUE_ROOT}/scripts/stop_all.sh"
+  echo "  ${VENUE_ROOT}/scripts/stop_all2.sh"
   echo "Then:"
   echo "  ${VENUE_ROOT}/scripts/start_all2.sh"
   exit 2
@@ -352,6 +352,6 @@ log "airframe: ${PX4_TARGET}  (not lidar-only)"
 log "down cam: bridge_down_cam → /camera/down/image  log=${LOG_DIR}/bridge_down_cam.log"
 log "QR:       /uc07/detection + /uc07/confirmed_target  log=${LOG_DIR}/ground_qr_recognize.log"
 log "sitrep:   ${SITREP_URL}"
-log "stop with: ${VENUE_ROOT}/scripts/stop_all.sh"
+log "stop with: ${VENUE_ROOT}/scripts/stop_all2.sh"
 echo "${SITREP_URL}"
 exit 0
