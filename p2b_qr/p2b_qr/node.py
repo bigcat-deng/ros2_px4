@@ -239,15 +239,16 @@ class GroundQrRecognize(Node):
                 track.published = True
                 track.last_pub_wall = now_wall
 
+            # Confirm any stable plaintext (known target_* or new decoded content).
             if (
-                obs.has_valid_target
+                bool((obs.payload or "").strip())
                 and track.confirm_streak >= self.confirm_frames
                 and (
                     obs.payload not in self._confirmed
                     or self.publish_duplicate_confirms
                 )
             ):
-                self._publish_confirmed(track, obs.payload, obs.confidence, msg)
+                self._publish_confirmed(track, obs.payload.strip(), obs.confidence, msg)
 
         self._tracks = [t for t in self._tracks if id(t) in matched]
 
