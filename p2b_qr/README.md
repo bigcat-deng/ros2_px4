@@ -28,7 +28,20 @@ bash p2b_qr/scripts/smoke_static_qr.sh
 # → smoke_static_qr: 6/6
 ```
 
-## Guest 联调
+## Guest 一键栈（推荐）
+
+相对 `start_all.sh`（仅雷达）另有 **`start_all2.sh`**：换 `gz_x500_lidar_down_cam_down_venue_25`，并拉起 `bridge_down_cam` + 识码节点。
+
+```bash
+# 需已 install_to_px4（含 22001 / cam_down 机型）
+# p2b_qr 可在 ~/venue_map/p2b_qr 或 ~/ros2_px4/p2b_qr（或 export P2B_QR_ROOT=…）
+~/venue_map/scripts/stop_all.sh
+~/venue_map/scripts/start_all2.sh
+```
+
+仓内副本：`p2b_qr/scripts/start_all2.sh`、`new_models/venue_map/scripts/start_all2.sh`。
+
+手动两终端仍可用：
 
 ```bash
 bash …/p2b_qr/scripts/bridge_down_cam.sh
