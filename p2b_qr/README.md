@@ -30,7 +30,7 @@ bash p2b_qr/scripts/smoke_static_qr.sh
 
 ## Guest 一键栈（推荐）
 
-相对 `start_all.sh`（仅雷达）另有 **`start_all2.sh`**：换 `gz_x500_lidar_down_cam_down_venue_25`，并拉起 `bridge_down_cam` + 识码节点。
+相对 `start_all.sh`（仅雷达）另有 **`start_all2.sh`**：换 `gz_x500_lidar_down_cam_down_venue_25`，并拉起 `bridge_down_cam` + 识码节点；sitrep / dispatch / uc08 使用 `*_cam_down.yaml`（`uav_model_name: x500_lidar_down_cam_down_0`），监控与自检 B 跟踪新飞机。
 
 ```bash
 # 需已 install_to_px4（含 22001 / cam_down 机型）

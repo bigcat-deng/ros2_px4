@@ -23,6 +23,11 @@ PX4_TARGET="${PX4_TARGET:-gz_x500_lidar_down_cam_down_venue_25}"
 PX4_READY_TIMEOUT_SEC="${PX4_READY_TIMEOUT_SEC:-180}"
 CAM_READY_TIMEOUT_SEC="${CAM_READY_TIMEOUT_SEC:-60}"
 SITREP_URL="${SITREP_URL:-http://10.63.29.147:8091/}"
+# Monitor / self-check / fuse must track the cam_down instance name, not lidar-only.
+SITREP_CONFIG="${SITREP_CONFIG:-${VENUE_ROOT}/uc11_sitrep/config/uc11_sitrep_cam_down.yaml}"
+UC10_CONFIG="${UC10_CONFIG:-${VENUE_ROOT}/uc10_dispatch/config/uc10_dispatch_cam_down.yaml}"
+UC08_CONFIG="${UC08_CONFIG:-${VENUE_ROOT}/uc08_map/config/uc08_map_cam_down.yaml}"
+UAV_MODEL_NAME="${UAV_MODEL_NAME:-x500_lidar_down_cam_down_0}"
 # Where p2b_qr scripts live (bridge + recognize). Override with P2B_QR_ROOT.
 P2B_QR_ROOT="${P2B_QR_ROOT:-}"
 
@@ -256,40 +261,65 @@ if [[ -f "${VENUE_ROOT}/air_ground/logs/venue_ugv_tf.pid" ]]; then
   record_pid "venue_ugv_tf" "$(cat "${VENUE_ROOT}/air_ground/logs/venue_ugv_tf.pid" 2>/dev/null)"
 fi
 
-# 5) UC-11 sitrep
+# 5) UC-11 sitrep (always cam_down model so monitor matches PX4_TARGET)
+if [[ ! -f "${SITREP_CONFIG}" ]]; then
+  fail "missing sitrep config: ${SITREP_CONFIG}"
+fi
 if is_running_pattern 'uc11_sitrep_server.py'; then
-  log "uc11_sitrep already running — skip."
-else
-  log "Starting uc11_sitrep..."
-  (
-    source_ros
-    exec "${VENUE_ROOT}/uc11_sitrep/scripts/start_uc11_sitrep.sh"
-  ) >"${LOG_DIR}/uc11_sitrep.log" 2>&1 &
-  record_pid "uc11_sitrep" "$!"
-  sleep 1
+  log "Restarting uc11_sitrep with cam_down model (${UAV_MODEL_NAME})..."
+  pkill -f 'uc11_sitrep_server.py' 2>/dev/null || true
+  sleep 0.5
 fi
+log "Starting uc11_sitrep (--config ${SITREP_CONFIG})..."
+(
+  source_ros
+  exec "${VENUE_ROOT}/uc11_sitrep/scripts/start_uc11_sitrep.sh" --config "${SITREP_CONFIG}"
+) >"${LOG_DIR}/uc11_sitrep.log" 2>&1 &
+record_pid "uc11_sitrep" "$!"
+sleep 1
 
-# 6) UC-10 dispatch
-if is_running_pattern 'uc10_dispatch_server.py'; then
-  log "uc10_dispatch already running — skip."
-else
-  log "Starting uc10_dispatch..."
-  (
-    source_ros
-    exec "${VENUE_ROOT}/uc10_dispatch/scripts/start_uc10_dispatch.sh"
-  ) >"${LOG_DIR}/uc10_dispatch.log" 2>&1 &
-  record_pid "uc10_dispatch" "$!"
-  sleep 1
+# 6) UC-10 dispatch (self_check_b + fly_b read uav_model_name from this config)
+if [[ ! -f "${UC10_CONFIG}" ]]; then
+  fail "missing dispatch config: ${UC10_CONFIG}"
 fi
+if is_running_pattern 'uc10_dispatch_server.py' \
+  || is_running_pattern 'uc10_self_check_b.py' \
+  || is_running_pattern 'uc10_fly_b.py'; then
+  log "Restarting uc10_dispatch stack with cam_down model (${UAV_MODEL_NAME})..."
+  pkill -f 'uc10_dispatch_server.py' 2>/dev/null || true
+  pkill -f 'uc10_self_check_a.py' 2>/dev/null || true
+  pkill -f 'uc10_self_check_b.py' 2>/dev/null || true
+  pkill -f 'uc10_load_a.py' 2>/dev/null || true
+  pkill -f 'uc10_route_b.py' 2>/dev/null || true
+  pkill -f 'uc10_fly_b.py' 2>/dev/null || true
+  sleep 0.5
+fi
+log "Starting uc10_dispatch (--config ${UC10_CONFIG})..."
+(
+  source_ros
+  export UC10_CONFIG
+  exec "${VENUE_ROOT}/uc10_dispatch/scripts/start_uc10_dispatch.sh" --config "${UC10_CONFIG}"
+) >"${LOG_DIR}/uc10_dispatch.log" 2>&1 &
+record_pid "uc10_dispatch" "$!"
+sleep 1
 
-# 7) UC-08 P3 helpers
+# 7) UC-08 P3 helpers (pose reader also needs cam_down model name)
 UC08_P3_START="${VENUE_ROOT}/uc08_map/scripts/start_uc08_p3.sh"
 UC08_PLAIN_START="${VENUE_ROOT}/uc08_map/scripts/start_uc08_map.sh"
-if is_running_pattern 'uc08_map_fuse.py' && is_running_pattern 'uc08_p3_ref_path.py'; then
-  log "uc08 P3 (fuse + wait-frozen ref_path) already running — skip."
-elif [[ -x "${UC08_P3_START}" ]]; then
-  log "Starting uc08 P3 (clear latest; await new fuse; ref_path after freeze)..."
+export UC08_CONFIG
+if [[ ! -f "${UC08_CONFIG}" ]]; then
+  log "WARN: missing uc08 config ${UC08_CONFIG} — P3 may use lidar-only model name."
+fi
+if is_running_pattern 'uc08_map_fuse.py' || is_running_pattern 'uc08_p3_ref_path.py'; then
+  log "Restarting uc08 P3 with cam_down model (${UAV_MODEL_NAME})..."
+  pkill -f 'uc08_map_fuse.py' 2>/dev/null || true
+  pkill -f 'uc08_p3_ref_path.py' 2>/dev/null || true
+  sleep 0.5
+fi
+if [[ -x "${UC08_P3_START}" ]]; then
+  log "Starting uc08 P3 (clear latest; await new fuse; ref_path after freeze; config=${UC08_CONFIG})..."
   (
+    export UC08_CONFIG
     exec "${UC08_P3_START}"
   ) >"${LOG_DIR}/uc08_p3.log" 2>&1 &
   record_pid "uc08_p3" "$!"
@@ -302,15 +332,12 @@ elif [[ -x "${UC08_P3_START}" ]]; then
   fi
 elif [[ -x "${UC08_PLAIN_START}" ]]; then
   log "start_uc08_p3.sh missing — fallback plain uc08_map (no ref_path)..."
-  if is_running_pattern 'uc08_map_fuse.py'; then
-    log "uc08_map already running — skip."
-  else
-    (
-      source_ros
-      exec "${UC08_PLAIN_START}" --clear-latest
-    ) >"${LOG_DIR}/uc08_map.log" 2>&1 &
-    record_pid "uc08_map" "$!"
-  fi
+  (
+    source_ros
+    export UC08_CONFIG
+    exec "${UC08_PLAIN_START}" --clear-latest
+  ) >"${LOG_DIR}/uc08_map.log" 2>&1 &
+  record_pid "uc08_map" "$!"
 else
   log "uc08 P3 / map start scripts not present — skip."
 fi
@@ -349,6 +376,10 @@ echo
 log "=== stack up (start_all2) ==="
 log "pid file: ${PID_FILE}"
 log "airframe: ${PX4_TARGET}  (not lidar-only)"
+log "gz model: ${UAV_MODEL_NAME}  (sitrep/self_check_b/fly_b/uc08)"
+log "sitrep cfg: ${SITREP_CONFIG}"
+log "dispatch cfg: ${UC10_CONFIG}"
+log "uc08 cfg: ${UC08_CONFIG}"
 log "down cam: bridge_down_cam → /camera/down/image  log=${LOG_DIR}/bridge_down_cam.log"
 log "QR:       /uc07/detection + /uc07/confirmed_target  log=${LOG_DIR}/ground_qr_recognize.log"
 log "sitrep:   ${SITREP_URL}"
