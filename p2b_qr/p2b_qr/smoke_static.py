@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from p2b_qr.decode import decode_path
+from p2b_qr.decode import decode_path, detect_path
 
 
 def default_roots() -> List[Path]:
@@ -52,21 +52,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             results.append({"target_id": tid, "ok": False, "error": "png_missing"})
             print(f"FAIL {tid}: png not found under {roots[0]}", file=sys.stderr)
             continue
+        dets = detect_path(str(path))
         hit = decode_path(str(path))
-        good = hit is not None and hit.payload == tid
+        detected = len(dets) > 0 and dets[0].corners_px is not None
+        good = hit is not None and hit.payload == tid and detected
         if good:
             ok += 1
             if not args.json:
-                print(f"PASS {tid} <- {path}")
+                print(f"PASS {tid} detect+decode <- {path}")
         else:
             got = hit.payload if hit else None
-            print(f"FAIL {tid}: decoded={got!r} path={path}", file=sys.stderr)
+            print(
+                f"FAIL {tid}: detected={detected} decoded={got!r} path={path}",
+                file=sys.stderr,
+            )
         results.append(
             {
                 "target_id": tid,
                 "ok": good,
+                "detected": detected,
                 "path": str(path),
                 "decoded": hit.payload if hit else None,
+                "corners_px": [list(p) for p in dets[0].corners_px] if dets else None,
                 "confidence": hit.confidence if hit else 0.0,
             }
         )

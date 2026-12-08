@@ -17,10 +17,14 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("image_topic", default_value="/camera/down/image"),
             DeclareLaunchArgument(
+                "detection_topic", default_value="/uc07/detection"
+            ),
+            DeclareLaunchArgument(
                 "confirmed_topic", default_value="/uc07/confirmed_target"
             ),
             DeclareLaunchArgument("state_topic", default_value="/uc07/state"),
             DeclareLaunchArgument("known_targets_file", default_value=default_known),
+            DeclareLaunchArgument("detect_frames", default_value="2"),
             DeclareLaunchArgument("confirm_frames", default_value="2"),
             DeclareLaunchArgument("wp_id", default_value="-1"),
             Node(
@@ -31,10 +35,14 @@ def generate_launch_description():
                 parameters=[
                     {
                         "image_topic": LaunchConfiguration("image_topic"),
+                        "detection_topic": LaunchConfiguration("detection_topic"),
                         "confirmed_topic": LaunchConfiguration("confirmed_topic"),
                         "state_topic": LaunchConfiguration("state_topic"),
                         "known_targets_file": LaunchConfiguration(
                             "known_targets_file"
+                        ),
+                        "detect_frames": ParameterValue(
+                            LaunchConfiguration("detect_frames"), value_type=int
                         ),
                         "confirm_frames": ParameterValue(
                             LaunchConfiguration("confirm_frames"), value_type=int
