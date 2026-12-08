@@ -15,6 +15,8 @@ and scan_dwell_s; no QR / SCAN_DONE.
 
 On ABORT: stop following the route and hover at the current position.
 Does not fly to the land pad, does not return-to-pad.
+Climb/takeoff has no duration timeout: keep climbing until cruise
+altitude is reached, then continue wp_id 1–25.
 
 Frame lock (must): waypoints are Gazebo world ENU (frame_id=map).
 PX4 local ENU is zeroed at pad 1. world = px4 + frame_off; setpoints
@@ -636,6 +638,8 @@ class FlyB(Node):
         if self.phase == "CLIMB":
             x, y, z = self.pos_enu()
             elapsed = now - self.phase_t0
+            # Keep commanding cruise altitude; no climb/takeoff timeout abort in P2 —
+            # wait until altitude is reached, then continue the coverage route.
             z_cmd = min(self.alt_px4, self._climb_z0 + CLIMB_RATE * elapsed)
             self.publish_setpoint_enu(x, y, z_cmd, yaw_enu=self._first_leg_yaw_enu())
             wz = self.pos_world()[2]
@@ -654,9 +658,13 @@ class FlyB(Node):
                     f"FLY wp_id={wp['wp_id']} world ENU=({gx:.2f},{gy:.2f},{gz:.2f}) "
                     f"px4={self.wp_px4(gx, gy, gz)} yaw_enu_deg={yaw_deg}"
                 )
-            elif elapsed > 45.0:
-                self.get_logger().error(f"climb timeout z={z:.2f}")
-                self._enter_abort_hover("climb timeout")
+            elif elapsed >= 45.0 and int(elapsed) % 15 == 0 and (now - getattr(self, "_climb_warn_t", 0.0)) >= 1.0:
+                # Periodic status only — never abort on climb duration.
+                self._climb_warn_t = now
+                self.get_logger().warn(
+                    f"still climbing (no timeout) elapsed={elapsed:.0f}s "
+                    f"world_z={wz:.2f} px4_z={z:.2f} target={ALT_ENU:.2f}/{self.alt_px4:.2f}"
+                )
             return
 
         if self.phase == "FLY":
