@@ -60,3 +60,6 @@ qr_detection_topic: /uc07/detection
 qr_confirmed_topic: /uc07/confirmed_target
 qr_freshness_s: 8.0
 qr_max_markers: 32
+# Confirmed QR stickers snap to these priors on the fused map.
+qr_known_targets_file: /home/deng/venue_map/p2b_qr/config/known_targets.yaml
+qr_confirmed_cache: /home/deng/venue_map/uc11_sitrep/verify/qr_confirmed.json

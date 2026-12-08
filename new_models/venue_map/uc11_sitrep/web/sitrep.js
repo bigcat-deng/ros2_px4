@@ -456,14 +456,20 @@
   function drawQrMarkers(qr) {
     if (!qr || !Array.isArray(qr.markers)) return;
     // High-visibility red: hollow = DETECTED, solid = CONFIRMED; black text on solid.
+    // Same style on live cruise map and fused/frozen map (合成图).
     const QR_RED = "#e53935";
+    const fused =
+      !!(qr && qr.fused_view) ||
+      (snapshot && (snapshot.map_frozen || snapshot.map_mode === "fused"));
     qr.markers.forEach((m) => {
       if (m.x == null || m.y == null) return;
       const confirmed = m.status === "CONFIRMED";
+      // On fused map, skip aircraft-placeholder detections (not true sticker pose).
+      if (fused && !confirmed && m.xy_source === "uav_placeholder") return;
       const [cx, cy] = mapToCanvas(m.x, m.y);
-      const r = metersToPx(confirmed ? 0.85 : 0.7);
+      const r = metersToPx(confirmed ? 0.95 : 0.75);
       ctx.save();
-      ctx.globalAlpha = m.stale ? 0.65 : 1.0;
+      ctx.globalAlpha = confirmed && fused ? 1.0 : m.stale ? 0.7 : 1.0;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.lineWidth = Math.max(uiPx(3), metersToPx(0.12));
