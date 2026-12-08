@@ -6,12 +6,15 @@ Topics (std_msgs/String JSON, reliable+volatile):
   pub /uc07/confirmed_target  — Step B: confirmed target_01…06 (business truth)
   pub /uc07/state             — heartbeat
 
-Candidates/detections are for sitrep only; P3 packaging should use confirmed.
+Map x/y: project the *camera-detected QR center* (pixel) into map ENU using
+UAV Gazebo pose + down-cam intrinsics (relative geometry). Not UAV nadir
+alone, not venue sticker priors.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -27,7 +30,7 @@ try:
         QoSProfile,
         ReliabilityPolicy,
     )
-    from sensor_msgs.msg import Image
+    from sensor_msgs.msg import CameraInfo, Image
     from std_msgs.msg import String
 except ImportError as exc:  # pragma: no cover - Mac offline
     raise SystemExit(
@@ -36,7 +39,7 @@ except ImportError as exc:  # pragma: no cover - Mac offline
     ) from exc
 
 from p2b_qr.decode import detect_bgr, quad_iou
-from p2b_qr.known_targets import load_known_targets, prior_xy
+from p2b_qr.gz_pose import GzPoseReader
 
 
 def volatile_qos() -> QoSProfile:
@@ -82,10 +85,10 @@ class GroundQrRecognize(Node):
     def __init__(self) -> None:
         super().__init__("ground_qr_recognize")
         self.declare_parameter("image_topic", "/camera/down/image")
+        self.declare_parameter("camera_info_topic", "/camera/down/camera_info")
         self.declare_parameter("detection_topic", "/uc07/detection")
         self.declare_parameter("confirmed_topic", "/uc07/confirmed_target")
         self.declare_parameter("state_topic", "/uc07/state")
-        self.declare_parameter("known_targets_file", "")
         self.declare_parameter("detect_frames", 2)
         self.declare_parameter("confirm_frames", 2)
         self.declare_parameter("track_iou", 0.3)
@@ -95,12 +98,20 @@ class GroundQrRecognize(Node):
         self.declare_parameter("publish_duplicate_confirms", False)
         self.declare_parameter("republish_detections", True)
         self.declare_parameter("detection_repub_s", 1.0)
+        self.declare_parameter("gz_pose_topic", "/world/venue_25/pose/info")
+        self.declare_parameter("uav_model_name", "x500_lidar_down_cam_down_0")
+        self.declare_parameter("ground_z", 0.0)
+        self.declare_parameter("pose_max_age_s", 1.0)
+        # Camera mount relative to UAV body ENU-ish: mono_cam_down pitch≈90°.
+        # Image +u (right) ≈ body +Y; image +v (down) ≈ body −X (nose).
+        self.declare_parameter("cam_body_x_from_v", -1.0)
+        self.declare_parameter("cam_body_y_from_u", 1.0)
 
         image_topic = str(self.get_parameter("image_topic").value)
+        camera_info_topic = str(self.get_parameter("camera_info_topic").value)
         detection_topic = str(self.get_parameter("detection_topic").value)
         confirmed_topic = str(self.get_parameter("confirmed_topic").value)
         state_topic = str(self.get_parameter("state_topic").value)
-        known_file = str(self.get_parameter("known_targets_file").value) or None
         self.detect_frames = max(1, int(self.get_parameter("detect_frames").value))
         self.confirm_frames = max(1, int(self.get_parameter("confirm_frames").value))
         self.track_iou = float(self.get_parameter("track_iou").value)
@@ -108,8 +119,7 @@ class GroundQrRecognize(Node):
         self.delivery_flag_default = bool(
             self.get_parameter("delivery_flag_default").value
         )
-        cfg_frame, self.known = load_known_targets(known_file)
-        self.frame_id = str(self.get_parameter("frame_id").value) or cfg_frame
+        self.frame_id = str(self.get_parameter("frame_id").value) or "map"
         self.publish_duplicate_confirms = bool(
             self.get_parameter("publish_duplicate_confirms").value
         )
@@ -117,6 +127,10 @@ class GroundQrRecognize(Node):
             self.get_parameter("republish_detections").value
         )
         self.detection_repub_s = float(self.get_parameter("detection_repub_s").value)
+        self.ground_z = float(self.get_parameter("ground_z").value)
+        self.pose_max_age_s = float(self.get_parameter("pose_max_age_s").value)
+        self.cam_body_x_from_v = float(self.get_parameter("cam_body_x_from_v").value)
+        self.cam_body_y_from_u = float(self.get_parameter("cam_body_y_from_u").value)
 
         self._bridge = CvBridge()
         self._tracks: List[_Track] = []
@@ -127,6 +141,12 @@ class GroundQrRecognize(Node):
         self._last_decode: Optional[str] = None
         self._last_detection_id: Optional[str] = None
         self._frames = 0
+        self._camera_info: Optional[CameraInfo] = None
+
+        gz_topic = str(self.get_parameter("gz_pose_topic").value)
+        model = str(self.get_parameter("uav_model_name").value)
+        self._gz = GzPoseReader(gz_topic, model)
+        self._gz.start()
 
         self.pub_detection = self.create_publisher(
             String, detection_topic, volatile_qos()
@@ -136,14 +156,29 @@ class GroundQrRecognize(Node):
         )
         self.pub_state = self.create_publisher(String, state_topic, volatile_qos())
         self.create_subscription(Image, image_topic, self._on_image, sensor_qos())
+        self.create_subscription(
+            CameraInfo, camera_info_topic, self._on_camera_info, sensor_qos()
+        )
         self.create_timer(1.0, self._on_timer)
 
         self.get_logger().info(
-            f"two-step QR: {image_topic} → {detection_topic} / {confirmed_topic} "
-            f"(detect_frames={self.detect_frames}, confirm_frames={self.confirm_frames})"
+            f"two-step QR: {image_topic} → {detection_topic} / {confirmed_topic}; "
+            f"map xy = project(QR center_px → relative to UAV → map); "
+            f"gz model={model} (no sticker prior)"
         )
 
+    def destroy_node(self) -> bool:
+        try:
+            self._gz.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        return super().destroy_node()
+
+    def _on_camera_info(self, msg: CameraInfo) -> None:
+        self._camera_info = msg
+
     def _on_timer(self) -> None:
+        pose, err = self._gz.latest(self.pose_max_age_s)
         payload = {
             "node": "ground_qr_recognize",
             "mode": "detect_then_decode",
@@ -154,6 +189,9 @@ class GroundQrRecognize(Node):
             "confirmed": sorted(self._confirmed),
             "detect_seq": self._detect_seq,
             "confirm_seq": self._confirm_seq,
+            "pose_ok": pose is not None,
+            "pose_err": err or "",
+            "camera_info_ok": self._camera_info is not None,
             "stamp_wall_s": time.time(),
         }
         self.pub_state.publish(String(data=json.dumps(payload, ensure_ascii=False)))
@@ -235,6 +273,50 @@ class GroundQrRecognize(Node):
             "nanosec": int(img.header.stamp.nanosec),
         }
 
+    def _estimate_map_xy(
+        self, center_px: Tuple[float, float]
+    ) -> Tuple[Optional[float], Optional[float], str, str]:
+        """Project detected QR image center to map via UAV-relative geometry."""
+        pose, err = self._gz.latest(self.pose_max_age_s)
+        if pose is None:
+            return None, None, "none", f"no uav pose ({err or 'unavailable'})"
+
+        info = self._camera_info
+        if info is None or len(info.k) < 6 or info.k[0] <= 1.0 or info.k[4] <= 1.0:
+            return (
+                None,
+                None,
+                "none",
+                "camera_info required to project QR center relative to UAV",
+            )
+
+        uav_x = float(pose["x"])
+        uav_y = float(pose["y"])
+        uav_z = float(pose["z"])
+        yaw = float(pose["yaw"])
+        height = max(0.05, uav_z - self.ground_z)
+        u, v = float(center_px[0]), float(center_px[1])
+        fx = float(info.k[0])
+        fy = float(info.k[4])
+        cx = float(info.k[2]) if info.k[2] else float(info.width) * 0.5
+        cy = float(info.k[5]) if info.k[5] else float(info.height) * 0.5
+
+        # Meters in the image plane at ground distance (pinhole, nadir cam).
+        right_m = (u - cx) / fx * height
+        down_m = (v - cy) / fy * height
+        # Body ENU tangent: +X nose, +Y right. Down-cam pitch≈90° mapping:
+        body_x = self.cam_body_x_from_v * down_m
+        body_y = self.cam_body_y_from_u * right_m
+        # Rotate body offset by UAV yaw into map ENU.
+        dx = body_x * math.cos(yaw) - body_y * math.sin(yaw)
+        dy = body_x * math.sin(yaw) + body_y * math.cos(yaw)
+        return (
+            uav_x + dx,
+            uav_y + dy,
+            "qr_center_project",
+            "QR image-center projected relative to UAV pose into map (not UAV point, not prior)",
+        )
+
     def _publish_detection(
         self, track: _Track, confidence: float, img: Image
     ) -> None:
@@ -242,18 +324,19 @@ class GroundQrRecognize(Node):
         self._last_detection_id = track.detection_id
         cx = sum(p[0] for p in track.corners) / 4.0
         cy = sum(p[1] for p in track.corners) / 4.0
+        x, y, xy_source, xy_note = self._estimate_map_xy((cx, cy))
         body: Dict[str, Any] = {
             "event": "QR_DETECTED",
             "detection_id": track.detection_id,
             "stamp": self._stamp(img),
             "frame_id_image": img.header.frame_id or "camera_link",
-            "corners_px": [[float(u), float(v)] for u, v in track.corners],
+            "corners_px": [[float(a), float(b)] for a, b in track.corners],
             "center_px": [float(cx), float(cy)],
-            "x": None,
-            "y": None,
+            "x": x,
+            "y": y,
             "frame_id": self.frame_id,
-            "xy_source": "none",
-            "xy_note": "detect-only; map x/y not estimated in this slice",
+            "xy_source": xy_source,
+            "xy_note": xy_note,
             "confidence": float(confidence),
             "wp_id": self.wp_id,
             "seq": self._detect_seq,
@@ -261,10 +344,17 @@ class GroundQrRecognize(Node):
             "image_frame_id": img.header.frame_id or "",
         }
         self.pub_detection.publish(String(data=json.dumps(body, ensure_ascii=False)))
-        self.get_logger().info(
-            f"DETECTED {track.detection_id} seq={self._detect_seq} "
-            f"hint={track.last_payload or '-'}"
-        )
+        if x is not None and y is not None:
+            self.get_logger().info(
+                f"DETECTED {track.detection_id} seq={self._detect_seq} "
+                f"hint={track.last_payload or '-'} xy_source={xy_source} "
+                f"xy=({x:.2f},{y:.2f}) px=({cx:.0f},{cy:.0f})"
+            )
+        else:
+            self.get_logger().info(
+                f"DETECTED {track.detection_id} seq={self._detect_seq} "
+                f"hint={track.last_payload or '-'} xy_source={xy_source}"
+            )
 
     def _publish_confirmed(
         self, track: _Track, target_id: str, confidence: float, img: Image
@@ -273,7 +363,9 @@ class GroundQrRecognize(Node):
         self._confirm_seq += 1
         self._last_decode = target_id
         self._last_detection_id = track.detection_id
-        xy = prior_xy(target_id, self.known)
+        cx = sum(p[0] for p in track.corners) / 4.0
+        cy = sum(p[1] for p in track.corners) / 4.0
+        x, y, xy_source, xy_note = self._estimate_map_xy((cx, cy))
         body: Dict[str, Any] = {
             "event": "TARGET_CONFIRMED",
             "target_id": target_id,
@@ -285,25 +377,25 @@ class GroundQrRecognize(Node):
             "wp_id": self.wp_id,
             "delivery_flag": self.delivery_flag_default,
             "image_frame_id": img.header.frame_id or "",
-            "corners_px": [[float(u), float(v)] for u, v in track.corners],
+            "corners_px": [[float(a), float(b)] for a, b in track.corners],
+            "center_px": [float(cx), float(cy)],
+            "x": x,
+            "y": y,
+            "xy_source": xy_source,
+            "xy_note": xy_note,
         }
-        if xy is not None:
-            body["x"] = xy[0]
-            body["y"] = xy[1]
-            body["xy_source"] = "venue_map_prior"
-            body["xy_note"] = (
-                "map-frame sticker prior from venue_25; not vision-estimated pose"
+        self.pub_confirmed.publish(String(data=json.dumps(body, ensure_ascii=False)))
+        if x is not None and y is not None:
+            self.get_logger().info(
+                f"CONFIRMED {target_id} detection_id={track.detection_id} "
+                f"seq={self._confirm_seq} xy_source={xy_source} "
+                f"xy=({x:.2f},{y:.2f}) px=({cx:.0f},{cy:.0f})"
             )
         else:
-            body["x"] = None
-            body["y"] = None
-            body["xy_source"] = "none"
-            body["xy_note"] = "no prior; vision x/y not implemented in this slice"
-        self.pub_confirmed.publish(String(data=json.dumps(body, ensure_ascii=False)))
-        self.get_logger().info(
-            f"CONFIRMED {target_id} detection_id={track.detection_id} "
-            f"seq={self._confirm_seq} xy_source={body.get('xy_source')}"
-        )
+            self.get_logger().info(
+                f"CONFIRMED {target_id} detection_id={track.detection_id} "
+                f"seq={self._confirm_seq} xy_source={xy_source}"
+            )
 
     def _to_bgr(self, msg: Image) -> Optional[np.ndarray]:
         try:

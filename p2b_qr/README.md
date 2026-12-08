@@ -50,12 +50,12 @@ ros2 topic echo /uc07/detection --once
 ros2 topic echo /uc07/confirmed_target --once
 ```
 
-sitrep（`~/venue_map/uc11_sitrep`）已订上述两话题：地图画检出圈（虚线）→ 确认后升格 `target_0N`（实线）。无 map 坐标时暂挂飞机附近占位。
+sitrep（`~/venue_map/uc11_sitrep`）已订上述两话题：地图画检出圈（空心红）→ 确认后升格 `target_0N`（实心红 + 黑字 id）。圆直径固定 **1 m**。圆心是识别瞬间二维码图像中心相对无人机位姿投影到 map，不是机位点，也不是场地 prior。
 
 ## 字段要点
 
-- 检出：`detection_id`、`corners_px`、`center_px`；`x/y` 本片多为 `null`（`xy_source=none`）
-- 确认：含 `detection_id` + UC-07 字段；`x/y` 可为 `venue_map_prior`
+- 检出 / 确认：`detection_id`、`corners_px`、`center_px`；`x/y` 由 `qr_center_project`（针孔+下视高度+yaw）算出
+- 缺 `camera_info` 或 gz 机位时 `xy_source=none`（sitrep 才可能短暂用机位占位）
 - **P3 / 业务只认确认**；检出仅监控
 
 ## colcon（可选）
