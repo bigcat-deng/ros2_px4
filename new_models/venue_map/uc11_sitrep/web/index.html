@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="uc10-dispatch-url" content="" />
+  <title>地面站态势显示（UC-11）第一期</title>
+  <link rel="stylesheet" href="sitrep.css" />
+</head>
+<body>
+  <div class="sitrep-screen">
+    <header class="top">
+      <div class="title-block">
+        <h1>地面站态势显示（UC-11）</h1>
+        <p class="subtitle">第一期 · 只读 · 与 TF <code>map</code> 对齐（Gazebo 世界 ENU）</p>
+      </div>
+      <div class="top-meta">
+        <div class="badge readonly">纯渲染 · 零发布</div>
+        <div id="conn-pill" class="badge wait">连接中</div>
+        <div id="clock" class="clock"></div>
+      </div>
+    </header>
+
+    <main>
+      <section class="stage">
+        <div class="map-toolbar">
+          <button type="button" id="btn-zoom-in" title="放大">+</button>
+          <button type="button" id="btn-zoom-out" title="缩小">−</button>
+          <button type="button" id="btn-reset-view">复位场地</button>
+          <button type="button" id="btn-fit-grid">看全图</button>
+          <span class="map-hint">拖拽平移 · 滚轮缩放 · 边缘滚动条</span>
+        </div>
+        <div class="map-frame">
+          <canvas id="view" width="900" height="900" aria-label="map 系画布"></canvas>
+          <div id="map-watermark" class="watermark">尚无地图</div>
+          <div class="map-scroll map-scroll-y" aria-hidden="true"><div class="thumb" id="thumb-y"></div></div>
+          <div class="map-scroll map-scroll-x" aria-hidden="true"><div class="thumb" id="thumb-x"></div></div>
+        </div>
+        <div class="stage-foot">
+          <span id="view-range">默认场地 32 m 见方，原点 (−16, −16)，X 向东，Y 向北。向下滚动可看到调度操作区。</span>
+          <span id="refresh-note">订阅刷新，非整页重载</span>
+        </div>
+      </section>
+
+      <aside class="panel">
+        <article class="card" id="card-map" data-layer="map">
+          <header>
+            <h2>地图层</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>尚无地图</p>
+          <dl>
+            <div><dt>话题</dt><dd data-topic></dd></div>
+            <div><dt>新鲜度</dt><dd data-age>—</dd></div>
+            <div><dt>发布者</dt><dd data-pubs>—</dd></div>
+            <div><dt>丢弃帧</dt><dd data-dropped>0</dd></div>
+          </dl>
+          <p class="warn" data-warning hidden></p>
+        </article>
+
+        <article class="card" id="card-uav" data-layer="uav">
+          <header>
+            <h2>飞机</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>连接中</p>
+          <dl>
+            <div><dt>来源</dt><dd data-source>—</dd></div>
+            <div><dt>位姿 (map)</dt><dd data-pose>—</dd></div>
+            <div><dt>新鲜度</dt><dd data-age>—</dd></div>
+            <div><dt>丢弃帧</dt><dd data-dropped>0</dd></div>
+          </dl>
+          <p class="warn" data-warning hidden></p>
+        </article>
+
+        <article class="card" id="card-ugv" data-layer="ugv">
+          <header>
+            <h2>小车</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>连接中</p>
+          <dl>
+            <div><dt>来源</dt><dd data-source>—</dd></div>
+            <div><dt>位姿 (map)</dt><dd data-pose>—</dd></div>
+            <div><dt>新鲜度</dt><dd data-age>—</dd></div>
+            <div><dt>轨迹</dt><dd data-trail>尚未记录</dd></div>
+            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 参考路径。</p>
+            <div><dt>丢弃帧</dt><dd data-dropped>0</dd></div>
+          </dl>
+          <p class="trail-actions">
+            <button type="button" id="btn-clear-trail">清除轨迹</button>
+            <span class="trail-note">只清本地显示，不发布话题</span>
+          </p>
+          <p class="warn" data-warning hidden></p>
+        </article>
+
+        <article class="card" id="card-route" data-layer="route">
+          <header>
+            <h2>巡航航线</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>尚未收到航线</p>
+          <dl>
+            <div><dt>话题</dt><dd data-topic>—</dd></div>
+            <div><dt>route_id</dt><dd data-route-id>—</dd></div>
+            <div><dt>航点</dt><dd data-wps>—</dd></div>
+            <div><dt>飞行进度</dt><dd data-flight-progress>—</dd></div>
+          </dl>
+          <p class="hint">只订阅描绘，空画布上也能画。扫描点另作标记。飞行进度来自调度状态（只读）。不经本节点下发航线、起飞或中止。</p>
+        </article>
+
+        <article class="card" id="card-ref-path" data-layer="ref-path">
+          <header>
+            <h2>UGV 参考路径</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>尚未收到参考路径</p>
+          <dl>
+            <div><dt>话题</dt><dd data-topic>/uc09/ref_path</dd></div>
+            <div><dt>path_id</dt><dd data-path-id>—</dd></div>
+            <div><dt>点数</dt><dd data-n-points>—</dd></div>
+            <div><dt>长度</dt><dd data-length>—</dd></div>
+          </dl>
+          <p class="hint">P3 橙虚线：只订阅 <code>/uc09/ref_path</code>。放行后看 UGV 卡青绿实线是否贴齐虚线（P4 Nav2）。本节点不发 /ugv/cmd_vel。</p>
+        </article>
+
+        <article class="card" id="card-p5" data-layer="p5">
+          <header>
+            <h2>精定位与投送</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>尚无已落笔结论</p>
+          <dl>
+            <div><dt>话题</dt><dd data-topic>/uc04/state</dd></div>
+            <div><dt>结论</dt><dd data-conclusion>—</dd></div>
+            <div><dt>明细</dt><dd data-detail>—</dd></div>
+            <div><dt>位姿</dt><dd data-pose>—</dd></div>
+            <div><dt>入区</dt><dd data-in-zone>—</dd></div>
+          </dl>
+          <p class="hint">P5 只显示已落笔结论（<code>ALIGNED</code> / <code>delivered</code>）；本节点不裁决、不发 /ugv/cmd_vel。</p>
+        </article>
+
+        <article class="card" id="card-qr" data-layer="qr">
+          <header>
+            <h2>地面 QR</h2>
+            <span class="state-pill" data-state>SUBSCRIBING</span>
+          </header>
+          <p class="label" data-label>尚未收到 QR 检出/确认</p>
+          <dl>
+            <div><dt>检出话题</dt><dd data-topic-det>/uc07/detection</dd></div>
+            <div><dt>确认话题</dt><dd data-topic-cfm>/uc07/confirmed_target</dd></div>
+            <div><dt>检出 / 确认</dt><dd data-counts>—</dd></div>
+            <div><dt>标记</dt><dd data-list>—</dd></div>
+          </dl>
+          <p class="hint">P2b 两步：先画检出（非结论色），识码后升格为 <code>target_0N</code>。无 map 坐标时暂挂飞机附近占位。只订阅，不裁决、不进 P3 包。</p>
+        </article>
+
+        <section class="legend">
+          <h2>生命周期</h2>
+          <ul>
+            <li><code>OFF</code> 进程未启动</li>
+            <li><code>SUBSCRIBING</code> 等待首帧（地图层可标「尚无地图」）</li>
+            <li><code>LIVE</code> 有效帧持续到达</li>
+            <li><code>DEGRADED</code> 超过 2 s 未刷新，置灰 + 最后已知值</li>
+            <li class="reserved"><code>ARCHIVED</code> 预留（尚无 <code>/uc10/close</code>，无收态按钮）</li>
+          </ul>
+          <p class="hint">只读态势层无控制；「自检」「启动」「起飞」「中止」「放行」只在下方调度区（8092）。本层描绘冻结图、巡航航线与 UGV 参考路径虚线。</p>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <section id="dispatch-ops" class="dispatch-ops" aria-label="调度操作区">
+    <header class="dispatch-head">
+      <div>
+        <h2>调度操作区</h2>
+        <p class="dispatch-sub">与只读态势层严格分开。「自检」「启动」「起飞」「中止」「放行」都只出现在本区，请求发往调度进程（8092），不经态势显示节点。「放行」仅当冻结地图与参考路径就绪时可用，下发 RELEASE_CMD，绝不发 /ugv/cmd_vel。不装 RTB、RESEND、急停、t0 或抽签。</p>
+      </div>
+      <div id="dispatch-conn" class="dispatch-conn wait">调度未连接</div>
+    </header>
+    <div class="dispatch-body">
+      <div class="dispatch-action">
+        <button id="btn-self-check" type="button" disabled>自检</button>
+        <button id="btn-start" type="button" disabled title="仅当自检总体为「通过」时才可按">启动</button>
+        <button id="btn-takeoff" type="button" disabled title="仅当 P1 本分片已完成时才可按">起飞</button>
+        <button id="btn-abort" type="button" disabled title="仅飞行中可按">中止</button>
+        <button id="btn-release" type="button" disabled title="仅当 P3 冻结图+参考路径就绪时可按">放行</button>
+        <p id="sc-mission" class="dispatch-mission">尚未发起本轮自检</p>
+        <p id="sc-error" class="dispatch-error" hidden></p>
+      </div>
+      <article id="sc-overall" class="sc-card idle">
+        <p class="sc-label" data-label>总体：未开始</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+      <article id="sc-a" class="sc-card idle">
+        <p class="sc-label" data-label>小车 A：未开始</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+      <article id="sc-b" class="sc-card idle">
+        <p class="sc-label" data-label>飞机 B：未开始</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+    </div>
+    <div class="p1-body">
+      <article id="p1-overall" class="sc-card idle">
+        <p class="sc-label" data-label>P1 总体：未开始</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+      <article id="p1-a" class="sc-card idle">
+        <p class="sc-label" data-label>A 装载：未开始</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+      <article id="p1-route" class="sc-card idle">
+        <p class="sc-label" data-label>航线：未发布</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+    </div>
+    <div class="p2-body">
+      <article id="p2-overall" class="sc-card idle">
+        <p class="sc-label" data-label>P2 总体：未开始</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+    </div>
+    <div class="p3-body">
+      <article id="p3-overall" class="sc-card idle">
+        <p class="sc-label" data-label>P3 总体：未就绪</p>
+        <p class="sc-reason" data-reason hidden></p>
+        <p class="sc-extra" data-extra hidden></p>
+      </article>
+    </div>
+    <p class="dispatch-foot">本区请求默认发往同一主机 8092 端口的调度进程。不发布 /ugv/cmd_vel 或任何飞控 setpoint。「放行」仅经 /uc10/cmd 下发 RELEASE_CMD。</p>
+  </section>
+
+  <script src="sitrep.js?v=qr-fused-20261208"></script>
+  <script src="dispatch_panel.js"></script>
+</body>
+</html>

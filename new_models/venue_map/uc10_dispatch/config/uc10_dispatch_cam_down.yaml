@@ -1,0 +1,38 @@
+# cam_down overlay for start_all2: UAV model x500_lidar_down_cam_down_0
+# P0 自检 + P1 并行启动分片配置。下列超时、话题与检查窗口均为实现选择，未拍板。
+# 调度与态势进程不得发布 /ugv/cmd_vel 或任何飞控 / 车控，也不得发布会让 B 起飞的 START。
+# 仅 A 侧 mock 装载节点可在 10 秒窗内短时发布 /ugv/cmd_vel（绝不是裸 /cmd_vel）。
+
+http_host: 0.0.0.0
+http_port: 8092
+state_hz: 10.0
+freshness_s: 2.0
+timeout_s: 15.0
+source_freshness_s: 2.0
+
+cmd_topic: /uc10/cmd
+event_topic: /uc10/event
+state_topic: /uc10/state
+
+ugv_odom_topic: /ugv/odom
+ugv_base_frame: ugv/base_link
+map_frame: map
+
+gz_pose_topic: /world/venue_25/pose/info
+uav_model_name: x500_lidar_down_cam_down_0
+vehicle_status_topic: /fmu/out/vehicle_status
+
+# P1 临时巡航航线（话题路径为实现选择，未拍板）
+route_topic: /uc09/route
+ugv_cmd_vel_topic: /ugv/cmd_vel
+load_duration_s: 10.0
+load_motion_s: 8.0
+load_max_from_start_m: 0.45
+load_out_east_m: 0.30
+load_out_south_m: 0.20
+aircraft_xy: [-0.1668, 15.9527]
+
+# Minimal P3 (no QR): RELEASE_CMD gate when frozen map + ref path ready.
+# C still never publishes /ugv/cmd_vel.
+map_frozen_topic: /uc08/map_frozen
+ref_path_topic: /uc09/ref_path

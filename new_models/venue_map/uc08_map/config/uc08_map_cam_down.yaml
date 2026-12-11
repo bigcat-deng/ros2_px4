@@ -1,0 +1,89 @@
+# cam_down overlay for start_all2: UAV model x500_lidar_down_cam_down_0
+# UC-08 P2b: cruise lidar scan → fused occupancy map (no QR).
+# Implementation choices for topic paths are not ratified.
+
+live_grid_topic: /lidar_down/occupancy_grid
+event_topic: /uc10/event
+cmd_topic: /uc08/cmd
+
+# Stable fused product for sitrep + P3 prep. Do not publish bare /map.
+map_topic: /uc08/map
+map_v0_topic: /uc08/map_v0
+map_frozen_topic: /uc08/map_frozen
+meta_topic: /uc08/map_meta
+# Latest hover-style per-WP occupancy (same cells as saved wpXX.png). Sitrep cruise layer.
+wp_scan_topic: /uc08/wp_scan
+
+map_frame: map
+resolution: 0.05
+# Common canvas covering venue_25 yellow box (±12.5) with margin.
+# Slightly larger than the 32 m sitrep field so live-cropped grids near ±16 do not clip.
+canvas_origin_x: -18.0
+canvas_origin_y: -18.0
+canvas_width_m: 36.0
+canvas_height_m: 36.0
+
+# Re-publish latched fused map so sitrep freshness (2 s) stays LIVE.
+republish_hz: 1.0
+
+# Persist Nav2-style map.yaml + map.pgm under this directory (latest/ + run stamp).
+# UTM default; on Mac the script DEFAULTS fall back to <pkg>/output if this path is absent.
+output_dir: /home/deng/venue_map/uc08_map/output
+
+# On every WP_REACHED: hover-style pointcloud accumulate; fuse on last_coverage / FUSE_NOW.
+snapshot_on_wp: true
+# Save each coverage WP as annotated wpXX.png + wpXX.npz + wpXX.json
+# under output/per_wp_scans_YYYYMMDD/ (wp01–wp25 from fly_b WP_REACHED).
+persist_per_wp: true
+per_wp_subdir: per_wp_scans
+
+# hover = accumulate /lidar_down/points (same as hover_scan_point.py).
+# occupancy_grid = legacy greyscale snapshot of /lidar_down/occupancy_grid.
+wp_scan_mode: hover
+lidar_topic: /lidar_down/points
+# Dwell window; must match fly_b SCAN_DWELL_S (same as hover_scan_point record_s=6).
+wp_scan_s: 6.0
+gz_pose_topic: /world/venue_25/pose/info
+uav_model_name: x500_lidar_down_cam_down_0
+yellow_half: 12.5
+# Fixed world window matching nav2_hover_scan / hover_scan_venue_25.
+hover_grid:
+  resolution: 0.05
+  origin: -16.0
+  size: 32.0
+  ground_z: [-0.40, 0.25]
+  obs_z: [0.25, 2.60]
+  min_range: 0.20
+  max_range: 20.0
+  azimuth_bins: 72
+  add_disk_radius_cells: 1
+  l_occ: 0.85
+  l_free: -0.45
+  l_min: -2.0
+  l_max: 3.5
+  occ_thr: 0.65
+  free_thr: 0.40
+  wall_connect_gap: 1.5
+
+# --- Fusion (aligned canvas + vote/log-odds; not hard OR) ---
+# fuse_mode: log_odds | vote | hard
+fuse_mode: log_odds
+lo_occ: 0.85
+lo_free: -0.4
+lo_clip: 5.0
+lo_occ_threshold: 0.55
+lo_free_threshold: -0.4
+vote_min_occ: 2
+vote_min_free: 1
+
+# Drop speckles: morphological open then neighbor-count threshold.
+# After isolate, only absorb unknown with >=8 free neighbors (no occ neighbor).
+isolate_filter: true
+isolate_min_neighbors: 1
+morph_open: true
+
+# Optional: only fuse snapshots whose z is in [min, max] (WP_REACHED / JSON sidecar).
+# Hover npz targets are ~5 m; leave disabled unless you want band gating.
+height_band_enable: false
+height_band_z_min: 4.0
+height_band_z_max: 6.0

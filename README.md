@@ -7,6 +7,7 @@ PX4 / Gazebo（gz-sim）仿真扩展：竞赛场地 `venue_25`、下视扫描雷
 | 路径 | 说明 |
 |------|------|
 | `new_models/` | 可移植安装包（`install_to_px4.sh` + `overlay/`） |
+| `p2b_qr/` | P2b 下视相机手桥 + 地面 QR 识码（UC-07 最小片） |
 | `docs/PX4仿真机型安装指引.md` | 教学用安装指引（zip / WSL / UTM） |
 | `gazebo_trees/` | 早期粉樱/橡树 Gazebo 模型与演示世界 |
 
@@ -27,7 +28,13 @@ PX4_GZ_MODEL_POSE="-0.1668,15.9527,0.20,0,0,-1.5708" \
 make px4_sitl gz_x500_depth_lidar_down_venue_25
 ```
 
-更细说明见 `new_models/INSTALL.md`、`new_models/RUNBOOK_x500_lidar_down_cam_down.md`。
+更细说明见 `new_models/INSTALL.md`、`new_models/RUNBOOK_x500_lidar_down_cam_down.md`、`p2b_qr/README.md`。
+
+离线识码冒烟（解 `target_01…06` PNG，无需仿真）：
+
+```bash
+bash p2b_qr/scripts/smoke_static_qr.sh
+```
 
 ## 许可与来源
 

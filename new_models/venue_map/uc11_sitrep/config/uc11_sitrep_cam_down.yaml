@@ -1,0 +1,65 @@
+# cam_down overlay for start_all2: UAV model x500_lidar_down_cam_down_0
+# UC-11 第一期只读态势显示。本文件只描述订阅与画面参数。
+# 本进程不得据此创建任何 ROS Publisher，也不加载已导出静态图作为默认第一帧。
+
+http_host: 0.0.0.0
+http_port: 8091
+freshness_s: 2.0
+broadcast_hz: 10.0
+view_origin: [-16.0, -16.0]
+view_size: 32.0
+map_frame: map
+
+# 巡航中：最新悬停式航点扫描（uc08 /uc08/wp_scan，与 per_wp wpXX 占用一致）
+map_topic: /uc08/wp_scan
+# 首个航点扫描前的回退（活 OccupancyGrid）；有 wp_scan 后不再优先
+fallback_map_topic: /lidar_down/occupancy_grid
+# 仅当 /uc08/map_frozen=true（本轮融合完成）才改画融合图；启动时不显示上轮结果。
+fused_map_topic: /uc08/map
+prefer_fused_map: true
+prefer_wp_scan: true
+
+ugv_odom_topic: /ugv/odom
+ugv_base_frame: ugv/base_link
+ugv_odom_frame: ugv/odom
+# /ugv/odom 位姿本身是 Gazebo 世界 ENU（与 map 恒等）。允许的 header.frame_id：
+ugv_accepted_frames:
+  - map
+  - ugv/odom
+  - odom
+  - default
+
+uav_base_frame: base_link
+uav_odom_frame: odom
+uav_model_name: x500_lidar_down_cam_down_0
+gz_pose_topic: /world/venue_25/pose/info
+# 仅当没有 Gazebo 世界位姿、且 TF map→odom 为恒等（venue_25 上不正确）时，
+# 把 PX4 本地 ENU 平移到 map。数值是 1 号位生成点，不是显示端重定义的原点。
+uav_local_origin_map: [-0.1668, 15.9527, 0.20]
+uav_odom_topic: /fmu/out/vehicle_odometry
+
+# 小车实际行驶轨迹（只存在显示进程内存，不发布 ROS 话题）
+ugv_trail_min_dist_m: 0.05
+ugv_trail_max_points: 8000
+
+# P1 临时巡航航线（只订阅描绘；话题路径为实现选择，未拍板）
+route_topic: /uc09/route
+# Minimal P3: UGV 参考路径（虚线）；只订阅，不发布
+ref_path_topic: /uc09/ref_path
+map_frozen_topic: /uc08/map_frozen
+prefer_frozen_label: true
+# Minimal P5: A-side align/deliver settled conclusions only (ALIGNED / delivered)
+p5_state_topic: /uc04/state
+p5_settled_statuses:
+  - ALIGNED
+  - delivered
+  - failed
+
+# P2b QR: Step A detections + Step B confirmed (subscribe-only; zero publishers)
+qr_detection_topic: /uc07/detection
+qr_confirmed_topic: /uc07/confirmed_target
+qr_freshness_s: 8.0
+qr_max_markers: 32
+# Confirmed QR stickers snap to these priors on the fused map.
+qr_known_targets_file: /home/deng/venue_map/p2b_qr/config/known_targets.yaml
+qr_confirmed_cache: /home/deng/venue_map/uc11_sitrep/verify/qr_confirmed.json

@@ -1,0 +1,162 @@
+{
+  "pass": 6,
+  "total": 6,
+  "results": [
+    {
+      "target_id": "target_01",
+      "ok": true,
+      "detected": true,
+      "path": "/Users/deng/Documents/workspaces/ros2_px4/new_models/venue_map/gz_models/ground_qr_target_01/target_01.png",
+      "decoded": "target_01",
+      "corners_px": [
+        [
+          141.0,
+          141.0
+        ],
+        [
+          882.0,
+          141.0
+        ],
+        [
+          882.0,
+          882.0
+        ],
+        [
+          141.0,
+          882.0
+        ]
+      ],
+      "confidence": 0.95
+    },
+    {
+      "target_id": "target_02",
+      "ok": true,
+      "detected": true,
+      "path": "/Users/deng/Documents/workspaces/ros2_px4/new_models/venue_map/gz_models/ground_qr_target_02/target_02.png",
+      "decoded": "target_02",
+      "corners_px": [
+        [
+          141.0,
+          141.0
+        ],
+        [
+          882.0,
+          141.0
+        ],
+        [
+          882.0,
+          882.0
+        ],
+        [
+          141.0,
+          882.0
+        ]
+      ],
+      "confidence": 0.95
+    },
+    {
+      "target_id": "target_03",
+      "ok": true,
+      "detected": true,
+      "path": "/Users/deng/Documents/workspaces/ros2_px4/new_models/venue_map/gz_models/ground_qr_target_03/target_03.png",
+      "decoded": "target_03",
+      "corners_px": [
+        [
+          141.0,
+          141.0
+        ],
+        [
+          882.0,
+          141.0
+        ],
+        [
+          882.0,
+          882.0
+        ],
+        [
+          141.0,
+          882.0
+        ]
+      ],
+      "confidence": 0.95
+    },
+    {
+      "target_id": "target_04",
+      "ok": true,
+      "detected": true,
+      "path": "/Users/deng/Documents/workspaces/ros2_px4/new_models/venue_map/gz_models/ground_qr_target_04/target_04.png",
+      "decoded": "target_04",
+      "corners_px": [
+        [
+          141.0,
+          141.0
+        ],
+        [
+          882.0,
+          141.0
+        ],
+        [
+          882.0,
+          882.0
+        ],
+        [
+          141.0,
+          882.0
+        ]
+      ],
+      "confidence": 0.95
+    },
+    {
+      "target_id": "target_05",
+      "ok": true,
+      "detected": true,
+      "path": "/Users/deng/Documents/workspaces/ros2_px4/new_models/venue_map/gz_models/ground_qr_target_05/target_05.png",
+      "decoded": "target_05",
+      "corners_px": [
+        [
+          141.0,
+          141.0
+        ],
+        [
+          882.0,
+          141.0
+        ],
+        [
+          882.0,
+          882.0
+        ],
+        [
+          141.0,
+          882.0
+        ]
+      ],
+      "confidence": 0.95
+    },
+    {
+      "target_id": "target_06",
+      "ok": true,
+      "detected": true,
+      "path": "/Users/deng/Documents/workspaces/ros2_px4/new_models/venue_map/gz_models/ground_qr_target_06/target_06.png",
+      "decoded": "target_06",
+      "corners_px": [
+        [
+          141.0,
+          141.0
+        ],
+        [
+          882.0,
+          141.0
+        ],
+        [
+          882.0,
+          882.0
+        ],
+        [
+          141.0,
+          882.0
+        ]
+      ],
+      "confidence": 0.95
+    }
+  ]
+}
