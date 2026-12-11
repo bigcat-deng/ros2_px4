@@ -1,13 +1,27 @@
-"""Read-only Gazebo model pose (map/world ENU). No ROS publishers."""
+"""Read-only Gazebo model pose buffer (world ENU, sim-time stamped).
+
+Subscribes in-process to a gz ``Pose_V`` topic and keeps a short history so a
+camera frame can be paired with the UAV pose at the *image* stamp (same Gazebo
+sim clock as ros_gz_bridge image headers). No ROS publishers.
+"""
 
 from __future__ import annotations
 
+import bisect
 import math
-import re
-import subprocess
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Tuple
+
+try:
+    from gz.msgs10.pose_v_pb2 import Pose_V
+    from gz.transport13 import Node as GzNode
+except ImportError:  # pragma: no cover - Mac offline
+    Pose_V = None
+    GzNode = None
+
+Quat = Tuple[float, float, float, float]
 
 
 def yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
@@ -16,114 +30,136 @@ def yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
     return math.atan2(siny_cosp, cosy_cosp)
 
 
-class GzPoseReader:
-    def __init__(self, topic: str, model_name: str, period_s: float = 0.15):
+def _slerp(a: Quat, b: Quat, f: float) -> Quat:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    dot = ax * bx + ay * by + az * bz + aw * bw
+    if dot < 0.0:
+        bx, by, bz, bw, dot = -bx, -by, -bz, -bw, -dot
+    if dot > 0.9995:
+        x, y, z, w = (ax + f * (bx - ax), ay + f * (by - ay),
+                      az + f * (bz - az), aw + f * (bw - aw))
+    else:
+        th = math.acos(dot)
+        s = math.sin(th)
+        ka = math.sin((1.0 - f) * th) / s
+        kb = math.sin(f * th) / s
+        x, y, z, w = (ka * ax + kb * bx, ka * ay + kb * by,
+                      ka * az + kb * bz, ka * aw + kb * bw)
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    return x / n, y / n, z / n, w / n
+
+
+class GzPoseBuffer:
+    def __init__(self, topic: str, model_name: str, history_s: float = 2.0):
         self.topic = topic
         self.model_name = model_name
-        self.period_s = max(0.05, float(period_s))
-        self._stop = threading.Event()
+        self.history_s = max(0.5, float(history_s))
         self._lock = threading.Lock()
-        self.pose: Optional[Dict[str, Any]] = None
+        self._t: Deque[float] = deque()
+        self._p: Deque[Tuple[float, float, float, Quat]] = deque()
+        self._last_wall = 0.0
+        self._msgs = 0
         self.err = ""
-        self._thread: Optional[threading.Thread] = None
+        self._node = None
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="p2b-gz-pose", daemon=True)
-        self._thread.start()
+        if GzNode is None or Pose_V is None:
+            self.err = "gz.transport13 / gz.msgs10 python bindings unavailable"
+            return
+        self._node = GzNode()
+        if not self._node.subscribe(Pose_V, self.topic, self._on_pose_v):
+            self.err = f"gz subscribe failed: {self.topic}"
 
     def stop(self) -> None:
-        self._stop.set()
+        if self._node is not None:
+            try:
+                self._node.unsubscribe(self.topic)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_pose_v(self, msg) -> None:
+        for p in msg.pose:
+            if p.name != self.model_name:
+                continue
+            t = float(msg.header.stamp.sec) + float(msg.header.stamp.nsec) * 1e-9
+            q = (p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
+            sample = (p.position.x, p.position.y, p.position.z, q)
+            with self._lock:
+                if self._t and t <= self._t[-1]:
+                    if t < self._t[-1] - 1.0:
+                        # Sim reset / clock jump backwards.
+                        self._t.clear()
+                        self._p.clear()
+                    else:
+                        return
+                self._t.append(t)
+                self._p.append(sample)
+                while self._t and self._t[-1] - self._t[0] > self.history_s:
+                    self._t.popleft()
+                    self._p.popleft()
+                self._last_wall = time.time()
+                self._msgs += 1
+                self.err = ""
+            return
+        self.err = f"model {self.model_name} missing in {self.topic}"
+
+    @staticmethod
+    def _pack(t: float, s: Tuple[float, float, float, Quat], **extra: Any) -> Dict[str, Any]:
+        x, y, z, q = s
+        out = {
+            "t": t,
+            "x": float(x),
+            "y": float(y),
+            "z": float(z),
+            "q": q,
+            "yaw": yaw_from_quat(*q),
+            "frame_id": "map",
+        }
+        out.update(extra)
+        return out
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            n = len(self._t)
+            span = (self._t[-1] - self._t[0]) if n > 1 else 0.0
+            return {
+                "samples": n,
+                "rate_hz": (n - 1) / span if span > 0 else 0.0,
+                "newest_t": self._t[-1] if n else None,
+                "msgs": self._msgs,
+            }
 
     def latest(self, max_age_s: float = 1.0) -> Tuple[Optional[Dict[str, Any]], str]:
         with self._lock:
-            if not self.pose:
-                return None, self.err
-            if time.time() - float(self.pose["recv_wall"]) > max_age_s:
+            if not self._t:
+                return None, self.err or "no gz pose yet"
+            if time.time() - self._last_wall > max_age_s:
                 return None, self.err or "gz pose stale"
-            return dict(self.pose), self.err
+            return self._pack(self._t[-1], self._p[-1]), self.err
 
-    def _run(self) -> None:
-        cmd = ["gz", "topic", "-e", "-t", self.topic, "-n", "1"]
-        while not self._stop.is_set():
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
-            except FileNotFoundError:
-                self.err = "gz not available"
-                self._stop.wait(1.0)
-                continue
-            except subprocess.TimeoutExpired:
-                self.err = "gz pose timeout"
-                self._stop.wait(0.5)
-                continue
-            except Exception:  # noqa: BLE001
-                self.err = "gz pose read failed"
-                self._stop.wait(0.5)
-                continue
-            if proc.returncode == 0 and proc.stdout:
-                parsed = self._extract(proc.stdout, self.model_name)
-                if parsed:
-                    pos, ori = parsed
-                    yaw = yaw_from_quat(
-                        float(ori.get("x", 0.0)),
-                        float(ori.get("y", 0.0)),
-                        float(ori.get("z", 0.0)),
-                        float(ori.get("w", 1.0)),
-                    )
-                    with self._lock:
-                        self.pose = {
-                            "x": float(pos["x"]),
-                            "y": float(pos["y"]),
-                            "z": float(pos["z"]),
-                            "yaw": float(yaw),
-                            "frame_id": "map",
-                            "recv_wall": time.time(),
-                        }
-                        self.err = ""
-                else:
-                    self.err = f"model {self.model_name} missing in gz pose"
-            else:
-                self.err = "gz pose unavailable"
-            self._stop.wait(self.period_s)
-
-    @staticmethod
-    def _extract(text: str, name: str):
-        key = f'name: "{name}"'
-        j = text.rfind(key)
-        if j < 0:
-            return None
-        start = text.rfind("pose {", 0, j)
-        if start < 0:
-            start = j
-        depth = 0
-        begun = False
-        end = len(text)
-        for k in range(start, len(text)):
-            if text[k] == "{":
-                depth += 1
-                begun = True
-            elif text[k] == "}":
-                depth -= 1
-                if begun and depth == 0:
-                    end = k + 1
-                    break
-        block = text[start:end]
-        pos = GzPoseReader._vec(block, "position")
-        ori = GzPoseReader._vec(block, "orientation")
-        if pos is None or ori is None:
-            return None
-        return pos, ori
-
-    @staticmethod
-    def _vec(block: str, tag: str):
-        m = re.search(tag + r"\s*\{([^}]*)\}", block)
-        if not m:
-            return None
-        body = m.group(1)
-        out = {}
-        for axis in ("x", "y", "z", "w"):
-            mm = re.search(rf"\b{axis}:\s*([-+0-9.eE]+)", body)
-            if mm:
-                out[axis] = float(mm.group(1))
-        if "x" not in out or "y" not in out or "z" not in out:
-            return None
-        return out
+    def at(self, t: float, max_gap_s: float = 0.1) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Pose at sim time ``t`` (linear position + slerp attitude)."""
+        with self._lock:
+            if not self._t:
+                return None, self.err or "no gz pose yet"
+            ts = self._t
+            if t <= ts[0]:
+                if ts[0] - t > max_gap_s:
+                    return None, f"image stamp {ts[0] - t:.3f}s older than pose buffer"
+                return self._pack(ts[0], self._p[0], dt=t - ts[0]), ""
+            if t >= ts[-1]:
+                if t - ts[-1] > max_gap_s:
+                    return None, f"image stamp {t - ts[-1]:.3f}s ahead of newest pose"
+                return self._pack(ts[-1], self._p[-1], dt=t - ts[-1]), ""
+            i = bisect.bisect_left(ts, t)
+            t0, t1 = ts[i - 1], ts[i]
+            s0, s1 = self._p[i - 1], self._p[i]
+        if t1 - t0 > max_gap_s:
+            return None, f"pose gap {t1 - t0:.3f}s around image stamp"
+        f = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+        x = s0[0] + f * (s1[0] - s0[0])
+        y = s0[1] + f * (s1[1] - s0[1])
+        z = s0[2] + f * (s1[2] - s0[2])
+        q = _slerp(s0[3], s1[3], f)
+        return self._pack(t, (x, y, z, q), dt=0.0, bracket=(t0, t1)), ""

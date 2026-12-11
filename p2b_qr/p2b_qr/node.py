@@ -7,7 +7,7 @@ Topics (std_msgs/String JSON, reliable+volatile):
   pub /uc07/state             — heartbeat
 
 Map x/y: project the *camera-detected QR center* (pixel) into map ENU using
-UAV Gazebo pose + down-cam intrinsics (relative geometry). Not UAV nadir
+UAV Gazebo pose interpolated at the image stamp + down-cam intrinsics. Not UAV nadir
 alone, not venue sticker priors.
 """
 
@@ -39,7 +39,21 @@ except ImportError as exc:  # pragma: no cover - Mac offline
     ) from exc
 
 from p2b_qr.decode import detect_bgr, quad_iou
-from p2b_qr.gz_pose import GzPoseReader
+from p2b_qr.gz_pose import GzPoseBuffer
+
+
+def _rotate(q, v):
+    """Rotate vector ``v`` by unit quaternion ``q`` = (x, y, z, w)."""
+    x, y, z, w = q
+    vx, vy, vz = v
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
 
 
 def volatile_qos() -> QoSProfile:
@@ -102,10 +116,13 @@ class GroundQrRecognize(Node):
         self.declare_parameter("uav_model_name", "x500_lidar_down_cam_down_0")
         self.declare_parameter("ground_z", 0.0)
         self.declare_parameter("pose_max_age_s", 1.0)
-        # Camera mount relative to UAV body ENU-ish: mono_cam_down pitch≈90°.
-        # Image +u (right) ≈ body +Y; image +v (down) ≈ body −X (nose).
+        self.declare_parameter("pose_history_s", 2.0)
+        # Max distance (s) from image stamp to a buffered pose sample.
+        self.declare_parameter("pose_max_gap_s", 0.1)
+        # Down-cam ray in body FLU: image +v (down) → body −X, image +u (right)
+        # → body −Y (FLU +Y is left). Verified against venue_25 sticker truth.
         self.declare_parameter("cam_body_x_from_v", -1.0)
-        self.declare_parameter("cam_body_y_from_u", 1.0)
+        self.declare_parameter("cam_body_y_from_u", -1.0)
 
         image_topic = str(self.get_parameter("image_topic").value)
         camera_info_topic = str(self.get_parameter("camera_info_topic").value)
@@ -129,6 +146,7 @@ class GroundQrRecognize(Node):
         self.detection_repub_s = float(self.get_parameter("detection_repub_s").value)
         self.ground_z = float(self.get_parameter("ground_z").value)
         self.pose_max_age_s = float(self.get_parameter("pose_max_age_s").value)
+        self.pose_max_gap_s = float(self.get_parameter("pose_max_gap_s").value)
         self.cam_body_x_from_v = float(self.get_parameter("cam_body_x_from_v").value)
         self.cam_body_y_from_u = float(self.get_parameter("cam_body_y_from_u").value)
 
@@ -145,8 +163,13 @@ class GroundQrRecognize(Node):
 
         gz_topic = str(self.get_parameter("gz_pose_topic").value)
         model = str(self.get_parameter("uav_model_name").value)
-        self._gz = GzPoseReader(gz_topic, model)
+        self._gz = GzPoseBuffer(
+            gz_topic, model, float(self.get_parameter("pose_history_s").value)
+        )
         self._gz.start()
+        self._pose_rejects = 0
+        self._last_pose_dt: Optional[float] = None
+        self._last_pose_used: Optional[Dict[str, Any]] = None
 
         self.pub_detection = self.create_publisher(
             String, detection_topic, volatile_qos()
@@ -164,7 +187,8 @@ class GroundQrRecognize(Node):
         self.get_logger().info(
             f"two-step QR: {image_topic} → {detection_topic} / {confirmed_topic}; "
             f"map xy = project(QR center_px → relative to UAV → map); "
-            f"gz model={model} (no sticker prior)"
+            f"gz model={model} pose={gz_topic} interpolated at image stamp "
+            f"(no sticker prior)"
         )
 
     def destroy_node(self) -> bool:
@@ -191,6 +215,9 @@ class GroundQrRecognize(Node):
             "confirm_seq": self._confirm_seq,
             "pose_ok": pose is not None,
             "pose_err": err or "",
+            "pose_buffer": self._gz.stats(),
+            "pose_rejects": self._pose_rejects,
+            "last_pose_dt_s": self._last_pose_dt,
             "camera_info_ok": self._camera_info is not None,
             "stamp_wall_s": time.time(),
         }
@@ -275,12 +302,24 @@ class GroundQrRecognize(Node):
         }
 
     def _estimate_map_xy(
-        self, center_px: Tuple[float, float]
+        self, center_px: Tuple[float, float], img: Image
     ) -> Tuple[Optional[float], Optional[float], str, str]:
-        """Project detected QR image center to map via UAV-relative geometry."""
-        pose, err = self._gz.latest(self.pose_max_age_s)
+        """Project detected QR image center to map via UAV pose at image stamp."""
+        t_img = float(img.header.stamp.sec) + float(img.header.stamp.nanosec) * 1e-9
+        pose, err = self._gz.at(t_img, self.pose_max_gap_s)
+        self._last_pose_used = None
         if pose is None:
-            return None, None, "none", f"no uav pose ({err or 'unavailable'})"
+            self._pose_rejects += 1
+            return None, None, "none", f"no uav pose at image stamp ({err or 'unavailable'})"
+        self._last_pose_dt = float(pose.get("dt", 0.0))
+        self._last_pose_used = {
+            "t": float(pose["t"]),
+            "x": float(pose["x"]),
+            "y": float(pose["y"]),
+            "z": float(pose["z"]),
+            "yaw": float(pose["yaw"]),
+            "q": [float(c) for c in pose["q"]],
+        }
 
         info = self._camera_info
         if info is None or len(info.k) < 6 or info.k[0] <= 1.0 or info.k[4] <= 1.0:
@@ -294,23 +333,26 @@ class GroundQrRecognize(Node):
         uav_x = float(pose["x"])
         uav_y = float(pose["y"])
         uav_z = float(pose["z"])
-        yaw = float(pose["yaw"])
-        height = max(0.05, uav_z - self.ground_z)
         u, v = float(center_px[0]), float(center_px[1])
         fx = float(info.k[0])
         fy = float(info.k[4])
         cx = float(info.k[2]) if info.k[2] else float(info.width) * 0.5
         cy = float(info.k[5]) if info.k[5] else float(info.height) * 0.5
 
-        # Meters in the image plane at ground distance (pinhole, nadir cam).
-        right_m = (u - cx) / fx * height
-        down_m = (v - cy) / fy * height
-        # Body ENU tangent: +X nose, +Y right. Down-cam pitch≈90° mapping:
-        body_x = self.cam_body_x_from_v * down_m
-        body_y = self.cam_body_y_from_u * right_m
-        # Rotate body offset by UAV yaw into map ENU.
-        dx = body_x * math.cos(yaw) - body_y * math.sin(yaw)
-        dy = body_x * math.sin(yaw) + body_y * math.cos(yaw)
+        # Pixel ray in body FLU (nadir camera), rotated by full UAV attitude
+        # at the image stamp, then intersected with the ground plane.
+        ray_b = (
+            self.cam_body_x_from_v * (v - cy) / fy,
+            self.cam_body_y_from_u * (u - cx) / fx,
+            -1.0,
+        )
+        wx, wy, wz = _rotate(pose["q"], ray_b)
+        if wz > -1e-3:
+            return None, None, "none", "camera ray does not hit ground (attitude)"
+        t = (self.ground_z - uav_z) / wz
+        if t <= 0.0:
+            return None, None, "none", "UAV below ground plane"
+        dx, dy = t * wx, t * wy
         return (
             uav_x + dx,
             uav_y + dy,
@@ -325,7 +367,7 @@ class GroundQrRecognize(Node):
         self._last_detection_id = track.detection_id
         cx = sum(p[0] for p in track.corners) / 4.0
         cy = sum(p[1] for p in track.corners) / 4.0
-        x, y, xy_source, xy_note = self._estimate_map_xy((cx, cy))
+        x, y, xy_source, xy_note = self._estimate_map_xy((cx, cy), img)
         body: Dict[str, Any] = {
             "event": "QR_DETECTED",
             "detection_id": track.detection_id,
@@ -338,6 +380,7 @@ class GroundQrRecognize(Node):
             "frame_id": self.frame_id,
             "xy_source": xy_source,
             "xy_note": xy_note,
+            "uav_pose": self._last_pose_used,
             "confidence": float(confidence),
             "wp_id": self.wp_id,
             "seq": self._detect_seq,
@@ -366,7 +409,7 @@ class GroundQrRecognize(Node):
         self._last_detection_id = track.detection_id
         cx = sum(p[0] for p in track.corners) / 4.0
         cy = sum(p[1] for p in track.corners) / 4.0
-        x, y, xy_source, xy_note = self._estimate_map_xy((cx, cy))
+        x, y, xy_source, xy_note = self._estimate_map_xy((cx, cy), img)
         body: Dict[str, Any] = {
             "event": "TARGET_CONFIRMED",
             "target_id": target_id,
@@ -384,6 +427,7 @@ class GroundQrRecognize(Node):
             "y": y,
             "xy_source": xy_source,
             "xy_note": xy_note,
+            "uav_pose": self._last_pose_used,
         }
         self.pub_confirmed.publish(String(data=json.dumps(body, ensure_ascii=False)))
         if x is not None and y is not None:

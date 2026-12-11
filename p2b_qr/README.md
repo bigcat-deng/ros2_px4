@@ -54,8 +54,10 @@ sitrep（`~/venue_map/uc11_sitrep`）已订上述两话题：地图画检出圈�
 
 ## 字段要点
 
-- 检出 / 确认：`detection_id`、`corners_px`、`center_px`；`x/y` 由 `qr_center_project`（针孔+下视高度+yaw）算出
-- 缺 `camera_info` 或 gz 机位时 `xy_source=none`（sitrep 才可能短暂用机位占位）
+- 检出 / 确认：`detection_id`、`corners_px`、`center_px`、`uav_pose`；`x/y` 由 `qr_center_project` 算出：像素射线（机体 FLU：图像右 → −Y，图像下 → −X）经无人机完整姿态旋转后与地面求交
+- 无人机位姿：进程内订阅 gz `/world/venue_25/pose/info`（约 70 Hz，sim time），保留 2 s 环形缓冲，按**图像 header 时间戳**插值（位置线性、姿态 slerp）；时间戳落在缓冲外超过 `pose_max_gap_s`（0.1 s）则拒绝
+- 缺 `camera_info` 或该时刻无位姿时 `xy_source=none`（sitrep 才可能短暂用机位占位）
+- 误差核对：`python3 scripts/measure_qr_xy_error.py --out errs.jsonl`（对比 gz 中 `marker_0N` 真值）
 - **P3 / 业务只认确认**；检出仅监控
 
 ## colcon（可选）
