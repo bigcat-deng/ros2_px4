@@ -894,12 +894,12 @@
   }
 
 
-  function updateFinalTargetBanner(ft) {
+  function updateFinalTargetBanner(ft, qr) {
     const banner = document.getElementById("final-target-banner");
     const contentEl = document.getElementById("final-target-content");
     const xyEl = document.getElementById("final-target-xy");
     if (!banner) return;
-    finalTarget = ft && ft.content ? ft : null;
+    finalTarget = ft && ft.content ? Object.assign({}, ft) : null;
     if (!finalTarget) {
       banner.hidden = true;
       banner.classList.add("empty");
@@ -907,15 +907,38 @@
       if (xyEl) xyEl.textContent = "";
       return;
     }
+    // Prefer search-detected map xy for this content (not preset prior).
+    let dx = finalTarget.detected_x;
+    let dy = finalTarget.detected_y;
+    let src = finalTarget.xy_source || "";
+    const rows = (qr && qr.match_table) || [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r && r.content === finalTarget.content && r.detected_x != null && r.detected_y != null) {
+        dx = r.detected_x;
+        dy = r.detected_y;
+        src = r.xy_source || src || "qr_center_project";
+        break;
+      }
+    }
+    if (dx != null && dy != null) {
+      finalTarget.x = dx;
+      finalTarget.y = dy;
+      finalTarget.xy_source = src;
+    } else {
+      finalTarget.x = null;
+      finalTarget.y = null;
+    }
     banner.hidden = false;
     banner.classList.remove("empty");
     if (contentEl) contentEl.textContent = String(finalTarget.content);
     if (xyEl) {
       if (finalTarget.x != null && finalTarget.y != null) {
         xyEl.textContent =
-          "map (" + Number(finalTarget.x).toFixed(3) + ", " + Number(finalTarget.y).toFixed(3) + ")";
+          "检出 (" + Number(finalTarget.x).toFixed(3) + ", " + Number(finalTarget.y).toFixed(3) + ")" +
+          (src ? " · " + src : "");
       } else {
-        xyEl.textContent = "";
+        xyEl.textContent = "等待巡航检出位置（不用内置先验作飞往点）";
       }
     }
   }
@@ -1018,7 +1041,9 @@
       flightProgress = msg.flight;
     }
     if (msg.final_target !== undefined) {
-      updateFinalTargetBanner(msg.final_target);
+      updateFinalTargetBanner(msg.final_target, msg.qr || qrLayer);
+    } else if (finalTarget) {
+      updateFinalTargetBanner(finalTarget, msg.qr || qrLayer);
     }
     if (msg.p5) {
       p5Conclusion = msg.p5;

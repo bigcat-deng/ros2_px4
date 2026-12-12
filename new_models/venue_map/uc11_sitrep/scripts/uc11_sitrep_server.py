@@ -925,10 +925,18 @@ class SitrepNode:
                 "route_id": p2.get("route_id") or "",
             }
             if isinstance(ft, dict) and ft.get("content"):
+                # Identity = content. Prefer search-detected xy; never treat preset as fly-to.
+                dx = ft.get("detected_x", ft.get("x"))
+                dy = ft.get("detected_y", ft.get("y"))
                 self._final_target = {
                     "content": str(ft.get("content")),
-                    "x": ft.get("x"),
-                    "y": ft.get("y"),
+                    "x": dx,
+                    "y": dy,
+                    "detected_x": dx,
+                    "detected_y": dy,
+                    "preset_x": ft.get("preset_x"),
+                    "preset_y": ft.get("preset_y"),
+                    "xy_source": ft.get("xy_source"),
                     "frame_id": str(ft.get("frame_id") or "map"),
                     "mission_id": str(ft.get("mission_id") or ""),
                 }

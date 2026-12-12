@@ -5,13 +5,12 @@ Node: /uc10_fly_b
 
 On START (from /uc10/cmd, published by C): arm, take off to ~5 m, fly the
 already-published temporary lawnmower coverage waypoints wp_id 1–25,
-then fly to the mission final_target (random QR from self-check) and hover. Does not execute the land waypoint (wp_id 26),
-does not disarm, does not land, does not decode QR, and does not
-start P3. WP_REACHED(last_coverage=true) is the hook for P2b map
-fuse (uc08_map_fuse → /uc08/map). After settle, briefly dwells
-SCAN_DWELL_S so uc08 can accumulate /lidar_down/points (hover-style
-per-wp maps). WP_REACHED is emitted at dwell start with scan=true
-and scan_dwell_s; no QR / SCAN_DONE.
+then fly to the *search-detected* map pose of the locked final QR
+content (from /uc07, not known_targets priors), refine-align over the
+sticker, and hover. Does not execute the land waypoint (wp_id 26),
+does not disarm, does not land, and does not start P3. After align,
+WP_REACHED(last_coverage=true) triggers uc08 map fuse. Coverage WPs
+still dwell SCAN_DWELL_S for hover-style per-wp scans.
 
 On ABORT: stop following the route and hover at the current position.
 Does not fly to the land pad, does not return-to-pad.
@@ -89,6 +88,12 @@ SETTLE_HOLD_S = 0.8
 # Hover at each coverage WP so uc08 can accumulate /lidar_down/points
 # (must match uc08_map.yaml wp_scan_s; same as hover_scan_point record_s=6).
 SCAN_DWELL_S = 6.0
+# Post-route: approach detected QR xy, then refine-align before fuse hover.
+ALIGN_ACCEPT_R = 0.35
+ALIGN_HOLD_S = 2.0
+ALIGN_TIMEOUT_S = 60.0
+ALIGN_CENTER_PX = 90.0  # optical-center tolerance when center_px present
+DETECT_TOPICS = ("/uc07/confirmed_target", "/uc07/detection")
 RATE_HZ = 20.0
 PRESTREAM_S = 2.0
 CLIMB_RATE = 0.6
@@ -151,6 +156,8 @@ class FlyB(Node):
         self.create_subscription(VehicleCommandAck, "/fmu/out/vehicle_command_ack_v1", self._on_ack, qos_sub)
         self.create_subscription(String, self.cmd_topic, self._on_cmd, reliable_volatile_qos())
         self.create_subscription(String, self.route_topic, self._on_route, reliable_transient_local_qos())
+        for topic in DETECT_TOPICS:
+            self.create_subscription(String, topic, self._on_qr, reliable_volatile_qos())
 
         gz_topic = str(cfg.get("gz_pose_topic") or GZ_TOPIC)
         model_name = str(cfg.get("uav_model_name") or MODEL_NAME)
@@ -163,7 +170,7 @@ class FlyB(Node):
         self.route_id = ""
         self.seq = 0
 
-        # IDLE / WAIT_STATE / STREAM / SWITCH / ARM / CLIMB / FLY / SETTLE / DWELL / HOVER / ABORT_HOVER
+        # IDLE / WAIT_STATE / STREAM / SWITCH / ARM / CLIMB / FLY / SETTLE / ALIGN / DWELL / HOVER / ABORT_HOVER
         self.phase = "IDLE"
         self.t0 = time.monotonic()
         self.phase_t0 = self.t0
@@ -178,8 +185,10 @@ class FlyB(Node):
         self.arm_sent = 0
         self._climb_z0 = 0.0
         self._hover_sp = None
-        self._final_target = None  # {content,x,y} from START
+        self._final_content: Optional[str] = None  # locked identity from START
+        self._detect_xy: Optional[dict[str, Any]] = None  # latest search pose for content
         self._flying_to_final = False
+        self._align_ok_t = None
         self._abort_reported = False
         self._done_reported = False
         self._pending_start: Optional[dict[str, Any]] = None
@@ -189,7 +198,7 @@ class FlyB(Node):
         self.timer = self.create_timer(1.0 / RATE_HZ, self._tick)
         self.get_logger().info(
             "uc10_fly_b ready (idle). Will arm/take off only after START. "
-            "Coverage wp_id 1–25 only; no land wp, no QR. "
+            "Coverage wp_id 1–25; then approach+align locked QR from /uc07. "
             f"After settle: SCAN_DWELL_S={SCAN_DWELL_S:g}s (hover-style uc08 scan). "
             "last_coverage WP_REACHED triggers uc08_map_fuse. "
             f"ETA after takeoff ≈ 9–11 min at 0.5 m/s + {SCAN_DWELL_S:g}s×25 dwell."
@@ -225,6 +234,33 @@ class FlyB(Node):
             self._pending_start = data
         elif cmd == CMD_ABORT:
             self._pending_abort = True
+
+    def _on_qr(self, msg: String) -> None:
+        """Latch search-time map xy for the locked final content (not priors)."""
+        data = parse_json_msg(msg.data)
+        if not data or not self._final_content:
+            return
+        content = (
+            data.get("target_id")
+            or data.get("payload")
+            or data.get("payload_hint")
+            or ""
+        )
+        content = str(content).strip()
+        if content != self._final_content:
+            return
+        if data.get("x") is None or data.get("y") is None:
+            return
+        src = str(data.get("xy_source") or "")
+        if src in ("uav_placeholder", "none", "venue_map_prior"):
+            return
+        self._detect_xy = {
+            "x": float(data["x"]),
+            "y": float(data["y"]),
+            "xy_source": src or "qr_center_project",
+            "center_px": data.get("center_px"),
+            "stamp_wall": time.monotonic(),
+        }
 
     def stamp(self) -> int:
         return int(self.get_clock().now().nanoseconds / 1000)
@@ -404,7 +440,7 @@ class FlyB(Node):
         return (cx, cy, cz), remaining, remaining <= ACCEPT_R
 
     def _begin_from_start(self, data: dict[str, Any]) -> None:
-        if self.phase in ("WAIT_STATE", "STREAM", "SWITCH", "ARM", "CLIMB", "FLY", "SETTLE", "DWELL"):
+        if self.phase in ("WAIT_STATE", "STREAM", "SWITCH", "ARM", "CLIMB", "FLY", "SETTLE", "ALIGN", "DWELL"):
             self.get_logger().warn("ignore START: already in a flight")
             return
         # Accept START from IDLE, or from HOVER / ABORT_HOVER after a later
@@ -423,26 +459,20 @@ class FlyB(Node):
         self._hover_sp = None
         self._pending_abort = False
         self._flying_to_final = False
+        self._align_ok_t = None
+        self._detect_xy = None
         ft = data.get("final_target")
-        if isinstance(ft, dict) and ft.get("x") is not None and ft.get("y") is not None:
-            self._final_target = {
-                "content": str(ft.get("content") or ft.get("target_id") or ""),
-                "x": float(ft["x"]),
-                "y": float(ft["y"]),
-            }
+        if isinstance(ft, dict) and (ft.get("content") or ft.get("target_id")):
+            self._final_content = str(ft.get("content") or ft.get("target_id")).strip()
         else:
-            self._final_target = None
+            self._final_content = None
         self.phase = "WAIT_STATE"
         self.t0 = time.monotonic()
         self.phase_t0 = self.t0
-        ft_s = (
-            f"{self._final_target['content']}@"
-            f"({self._final_target['x']:.2f},{self._final_target['y']:.2f})"
-            if self._final_target else "none"
-        )
         self.get_logger().info(
             f"START accepted mission={self.mission_id} route_id={self.route_id} "
-            f"will fly wp_id 1–25 then final_target={ft_s}; no land"
+            f"final_content={self._final_content or 'none'} "
+            "(post-route flies to /uc07 detected xy, then align; no prior fly-to)"
         )
 
     def _enter_abort_hover(self, reason: str) -> None:
@@ -698,15 +728,15 @@ class FlyB(Node):
                 self.phase = "SETTLE"
                 self.phase_t0 = now
                 self.settle_ok_t = None
-                if self._flying_to_final and self._final_target:
+                if self._flying_to_final:
                     self.get_logger().info(
-                        f"Near final_target={self._final_target.get('content')}, "
-                        "settling for fuse hover"
+                        f"Near detected QR approx content={self._final_content}, "
+                        "settling then ALIGN"
                     )
                 else:
                     wp = self.coverage[self.wp_index]
                     self.get_logger().info(
-                        f"Near wp_id={wp['wp_id']}, settling (map fuse listens; no QR)"
+                        f"Near wp_id={wp['wp_id']}, settling (map fuse listens)"
                     )
             return
 
@@ -740,7 +770,57 @@ class FlyB(Node):
                     self._enter_abort_hover("settle timeout")
                     return
             if settled:
-                self._on_wp_settled()
+                if self._flying_to_final:
+                    self._enter_align()
+                else:
+                    self._on_wp_settled()
+            return
+
+        if self.phase == "ALIGN":
+            if not self.is_offboard():
+                self.get_logger().error(f"left offboard during align (nav={self.nav_state()})")
+                self._enter_abort_hover("left offboard")
+                return
+            det = self._detect_xy
+            if det is not None:
+                self._goal = self.wp_px4(float(det["x"]), float(det["y"]), ALT_ENU)
+            if self._goal is None:
+                self._enter_abort_hover("align with no goal")
+                return
+            gx, gy, gz = self._goal
+            self.publish_setpoint_enu(gx, gy, gz, yaw_enu=self._segment_yaw_enu())
+            if self.frame_off is None or det is None:
+                err = 999.0
+                centered = False
+            else:
+                wx, wy, _wz = self.pos_world()
+                err = math.hypot(wx - float(det["x"]), wy - float(det["y"]))
+                centered = True
+                cp = det.get("center_px")
+                if isinstance(cp, (list, tuple)) and len(cp) >= 2:
+                    # Prefer optical centering when the sticker is in view.
+                    centered = math.hypot(float(cp[0]) - 640.0, float(cp[1]) - 480.0) <= ALIGN_CENTER_PX
+            if err <= ALIGN_ACCEPT_R and centered:
+                if self._align_ok_t is None:
+                    self._align_ok_t = now
+                if now - self._align_ok_t >= ALIGN_HOLD_S:
+                    self.get_logger().info(
+                        f"ALIGN ok content={self._final_content} err={err:.2f}m "
+                        f"xy_source={det.get('xy_source') if det else None}"
+                    )
+                    self._on_final_aligned()
+                    return
+            else:
+                self._align_ok_t = None
+            if now - self.phase_t0 >= ALIGN_TIMEOUT_S:
+                if det is not None:
+                    self.get_logger().warn(
+                        f"ALIGN timeout; proceeding with best detect "
+                        f"err={err:.2f}m content={self._final_content}"
+                    )
+                    self._on_final_aligned()
+                else:
+                    self._enter_abort_hover("align timeout without detection")
             return
 
         if self.phase == "DWELL":
@@ -754,27 +834,30 @@ class FlyB(Node):
                 self._after_scan_dwell()
             return
 
-    def _on_wp_settled(self) -> None:
-        if self._flying_to_final and self._final_target:
-            wid = 90  # synthetic: post-route final-QR hover (not a lawnmower wp)
-            wx = float(self._final_target["x"])
-            wy = float(self._final_target["y"])
-            wz = ALT_ENU
-            last = True
-            content = self._final_target.get("content") or ""
-        else:
-            wp = self.coverage[self.wp_index]
-            wid = int(wp["wp_id"])
-            wx, wy, wz = float(wp["x"]), float(wp["y"]), float(wp.get("z", ALT_ENU))
-            # Defer last_coverage until final-QR hover when a target is locked.
-            last = (self.wp_index >= len(self.coverage) - 1) and not self._final_target
-            content = ""
-        # Emit WP_REACHED at dwell start so uc08 begins hover-style accumulate
-        # while we hold still for SCAN_DWELL_S (no QR / SCAN_DONE).
+    def _enter_align(self) -> None:
+        self.phase = "ALIGN"
+        self.phase_t0 = time.monotonic()
+        self._align_ok_t = None
+        det = self._detect_xy
+        if det is not None:
+            self._goal = self.wp_px4(float(det["x"]), float(det["y"]), ALT_ENU)
+        self.get_logger().info(
+            f"ALIGN content={self._final_content} "
+            f"detect={None if not det else (round(det['x'],3), round(det['y'],3))} "
+            f"xy_source={None if not det else det.get('xy_source')}"
+        )
+
+    def _on_final_aligned(self) -> None:
+        """Aligned over detected QR → dwell with last_coverage to trigger fuse."""
+        det = self._detect_xy
+        wid = 90
         if self.frame_off is not None:
             cx, cy, cz = self.pos_world()
+        elif det is not None:
+            cx, cy, cz = float(det["x"]), float(det["y"]), ALT_ENU
         else:
-            cx, cy, cz = wx, wy, wz
+            cx = cy = 0.0
+            cz = ALT_ENU
         payload = {
             "wp_id": wid,
             "x": cx,
@@ -783,59 +866,94 @@ class FlyB(Node):
             "frame_id": "map",
             "scan": True,
             "scan_dwell_s": SCAN_DWELL_S,
-            "last_coverage": last,
+            "last_coverage": True,
+            "final_target": self._final_content,
+            "xy_source": None if not det else det.get("xy_source"),
         }
-        if content:
-            payload["final_target"] = content
         self.emit(EVENT_WP_REACHED, payload)
+        if det is not None:
+            self._goal = self.wp_px4(float(det["x"]), float(det["y"]), ALT_ENU)
+        self.phase = "DWELL"
+        self.phase_t0 = time.monotonic()
+        self.get_logger().info(
+            f"DWELL final content={self._final_content} "
+            f"world≈({cx:.3f},{cy:.3f},{cz:.3f}) last_coverage=true (fuse handoff)"
+        )
+
+    def _on_wp_settled(self) -> None:
+        wp = self.coverage[self.wp_index]
+        wid = int(wp["wp_id"])
+        wx, wy, wz = float(wp["x"]), float(wp["y"]), float(wp.get("z", ALT_ENU))
+        # Defer last_coverage until post-route QR align when a content is locked.
+        last = (self.wp_index >= len(self.coverage) - 1) and not self._final_content
+        if self.frame_off is not None:
+            cx, cy, cz = self.pos_world()
+        else:
+            cx, cy, cz = wx, wy, wz
+        self.emit(
+            EVENT_WP_REACHED,
+            {
+                "wp_id": wid,
+                "x": cx,
+                "y": cy,
+                "z": cz,
+                "frame_id": "map",
+                "scan": True,
+                "scan_dwell_s": SCAN_DWELL_S,
+                "last_coverage": last,
+            },
+        )
         self.phase = "DWELL"
         self.phase_t0 = time.monotonic()
         self.get_logger().info(
             f"DWELL wp_id={wid} {SCAN_DWELL_S:g}s for hover-style scan "
             f"world≈({cx:.3f},{cy:.3f},{cz:.3f}) last_coverage={last}"
-            + (f" final={content}" if content else "")
         )
 
     def _after_scan_dwell(self) -> None:
-        # Finished dwell over the final QR → stay there (map fuse already triggered).
         if self._flying_to_final:
             self._hover_sp = self._goal
             self.phase = "HOVER"
             self.phase_t0 = time.monotonic()
-            ft = self._final_target or {}
+            det = self._detect_xy or {}
             self.get_logger().info(
-                f"Final-target hover locked content={ft.get('content')} "
-                f"world=({ft.get('x')},{ft.get('y')}); map/UGV handoff may proceed. "
+                f"Final QR hover content={self._final_content} "
+                f"detect=({det.get('x')},{det.get('y')}) "
+                f"xy_source={det.get('xy_source')}; map/UGV handoff may proceed. "
                 "Will not fly land wp_id 26, will not disarm."
             )
             return
 
         last = self.wp_index >= len(self.coverage) - 1
         if last:
-            if self._final_target:
-                # Route done → fly to locked final QR overhead, then fuse there.
-                gx = float(self._final_target["x"])
-                gy = float(self._final_target["y"])
-                gz = ALT_ENU
+            if self._final_content and self._detect_xy is not None:
+                gx = float(self._detect_xy["x"])
+                gy = float(self._detect_xy["y"])
                 self._flying_to_final = True
                 self.phase = "FLY"
-                self.start_segment_to(self.wp_px4(gx, gy, gz))
+                self.start_segment_to(self.wp_px4(gx, gy, ALT_ENU))
                 yaw = self._segment_yaw_enu()
                 yaw_deg = None if yaw is None else round(math.degrees(yaw), 1)
                 self.get_logger().info(
-                    f"Coverage complete; FLY to final_target="
-                    f"{self._final_target.get('content')} "
-                    f"world ENU=({gx:.2f},{gy:.2f},{gz:.2f}) "
-                    f"px4={self.wp_px4(gx, gy, gz)} yaw_enu_deg={yaw_deg}"
+                    f"Coverage complete; FLY to DETECTED approx "
+                    f"content={self._final_content} "
+                    f"world ENU=({gx:.2f},{gy:.2f}) "
+                    f"xy_source={self._detect_xy.get('xy_source')} "
+                    f"yaw_enu_deg={yaw_deg} (not preset prior)"
                 )
                 return
-            # No final target locked → legacy hover at last coverage WP.
+            if self._final_content and self._detect_xy is None:
+                self.get_logger().error(
+                    f"Coverage complete but no /uc07 detect for "
+                    f"content={self._final_content}; hovering at last WP "
+                    "(will not use known_targets prior as fly-to)"
+                )
             self._hover_sp = self._goal
             self.phase = "HOVER"
             self.phase_t0 = time.monotonic()
             wid = int(self.coverage[self.wp_index]["wp_id"])
             self.get_logger().info(
-                f"Coverage complete at wp_id={wid} after dwell (no final_target). "
+                f"Coverage complete at wp_id={wid} after dwell. "
                 "Hover in place; will not fly land wp_id 26."
             )
             return

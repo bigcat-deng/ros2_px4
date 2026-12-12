@@ -353,16 +353,21 @@ class DispatchNode:
             self.started_wall = time.time()
             self.A.reset_for_run()
             self.B.reset_for_run()
-            # Lock this mission's final QR (random from known set) for post-route hover.
+            # Lock this mission's final QR *content* only (identity).
+            # Flight uses search-time detected map xy later — not these priors.
             if self._known_qr_targets:
                 import random as _random
                 pick = _random.choice(self._known_qr_targets)
                 self.final_target = {
                     "content": str(pick["content"]),
-                    "x": float(pick["x"]),
-                    "y": float(pick["y"]),
                     "frame_id": "map",
                     "mission_id": self.mission_id,
+                    # Display-only reference (not a fly-to setpoint):
+                    "preset_x": float(pick["x"]),
+                    "preset_y": float(pick["y"]),
+                    "detected_x": None,
+                    "detected_y": None,
+                    "xy_source": None,
                 }
             else:
                 self.final_target = None
