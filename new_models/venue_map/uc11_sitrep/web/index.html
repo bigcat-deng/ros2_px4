@@ -23,6 +23,11 @@
 
     <main>
       <section class="stage">
+        <div id="final-target-banner" class="final-target-banner empty" hidden>
+          <span class="ft-label">本轮最终目标</span>
+          <span id="final-target-content" class="ft-content">—</span>
+          <span id="final-target-xy" class="ft-xy"></span>
+        </div>
         <div class="map-toolbar">
           <button type="button" id="btn-zoom-in" title="放大">+</button>
           <button type="button" id="btn-zoom-out" title="缩小">−</button>
@@ -84,7 +89,7 @@
             <div><dt>位姿 (map)</dt><dd data-pose>—</dd></div>
             <div><dt>新鲜度</dt><dd data-age>—</dd></div>
             <div><dt>轨迹</dt><dd data-trail>尚未记录</dd></div>
-            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 参考路径。</p>
+            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 参考路径。跟线中 0.5 Hz 检测卡住 → 状态 <code>STUCK</code> 红闪。</p>
             <div><dt>丢弃帧</dt><dd data-dropped>0</dd></div>
           </dl>
           <p class="trail-actions">
@@ -170,6 +175,29 @@
     </main>
   </div>
 
+  <section id="qr-match-table" class="qr-match" aria-label="二维码对照表">
+    <header class="qr-match-head">
+      <div>
+        <h2>二维码对照表</h2>
+        <p class="qr-match-sub">预设内容与位置来自 known_targets；第三列为识别投影到 map 的位置。译码出未预设内容时追加新行。</p>
+      </div>
+    </header>
+    <div class="qr-match-wrap">
+      <table class="qr-match-table">
+        <thead>
+          <tr>
+            <th scope="col">预设内容</th>
+            <th scope="col">预设位置 (map)</th>
+            <th scope="col">检出匹配位置 (map)</th>
+          </tr>
+        </thead>
+        <tbody id="qr-match-body">
+          <tr class="empty"><td colspan="3">加载预设中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <section id="dispatch-ops" class="dispatch-ops" aria-label="调度操作区">
     <header class="dispatch-head">
       <div>
@@ -238,7 +266,7 @@
     <p class="dispatch-foot">本区请求默认发往同一主机 8092 端口的调度进程。不发布 /ugv/cmd_vel 或任何飞控 setpoint。「放行」仅经 /uc10/cmd 下发 RELEASE_CMD。</p>
   </section>
 
-  <script src="sitrep.js?v=qr-fused-20261208"></script>
+  <script src="sitrep.js?v=final-qr-20261212"></script>
   <script src="dispatch_panel.js"></script>
 </body>
 </html>
