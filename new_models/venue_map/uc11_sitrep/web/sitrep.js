@@ -38,10 +38,11 @@
   let cruiseRoute = null;
   let refPath = null;
   let flightProgress = null;
+  let finalTarget = null;
   let p5Conclusion = null;
   let qrLayer = null;
 
-  const STATE_CLASS = ["OFF", "SUBSCRIBING", "LIVE", "DEGRADED", "ARCHIVED"];
+  const STATE_CLASS = ["OFF", "SUBSCRIBING", "LIVE", "DEGRADED", "ARCHIVED", "STUCK"];
 
   function dpr() {
     return window.devicePixelRatio || 1;
@@ -453,21 +454,85 @@
     ctx.fillText(text, cx + uiPx(10), cy - uiPx(10));
   }
 
+  function drawQrPresetStars(qr) {
+    if (!qr || !Array.isArray(qr.known)) return;
+    const GOLD = "#ffd700";
+    const outerR = metersToPx(0.6);
+    const innerR = outerR * 0.4;
+    qr.known.forEach((k) => {
+      if (k.x == null || k.y == null) return;
+      const [cx, cy] = mapToCanvas(k.x, k.y);
+      ctx.save();
+      ctx.globalAlpha = 0.5;
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const r = i % 2 === 0 ? outerR : innerR;
+        const a = -Math.PI / 2 + (i * Math.PI) / 5;
+        const px = cx + r * Math.cos(a);
+        const py = cy + r * Math.sin(a);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = GOLD;
+      ctx.fill();
+      ctx.lineWidth = uiPx(1);
+      ctx.strokeStyle = "#8a6d00";
+      ctx.stroke();
+      ctx.globalAlpha = 1.0;
+      ctx.font = uiFont(11);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#4fa3ff";
+      ctx.fillText(String(k.content || ""), cx + outerR + uiPx(4), cy);
+      ctx.restore();
+    });
+  }
+
+
+  function drawFinalTargetMarker() {
+    if (!finalTarget || finalTarget.x == null || finalTarget.y == null) return;
+    const [cx, cy] = mapToCanvas(Number(finalTarget.x), Number(finalTarget.y));
+    const r = metersToPx(0.7);
+    ctx.save();
+    ctx.strokeStyle = "#ffd54f";
+    ctx.fillStyle = "rgba(255, 213, 79, 0.18)";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // crosshair
+    ctx.beginPath();
+    ctx.moveTo(cx - r * 1.4, cy);
+    ctx.lineTo(cx + r * 1.4, cy);
+    ctx.moveTo(cx, cy - r * 1.4);
+    ctx.lineTo(cx, cy + r * 1.4);
+    ctx.stroke();
+    ctx.fillStyle = "#ffd54f";
+    ctx.font = "600 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("最终 " + String(finalTarget.content), cx, cy - r - 6);
+    ctx.restore();
+  }
+
   function drawQrMarkers(qr) {
     if (!qr || !Array.isArray(qr.markers)) return;
     // High-visibility red: hollow = DETECTED, solid = CONFIRMED; black text on solid.
-    // Same style on live cruise map and fused/frozen map (合成图).
+    // Centers come from recognition-time QR projection (not venue priors).
+    // Circle diameter = 1 m (radius 0.5 m).
     const QR_RED = "#e53935";
+    const QR_RADIUS_M = 0.5;
     const fused =
       !!(qr && qr.fused_view) ||
       (snapshot && (snapshot.map_frozen || snapshot.map_mode === "fused"));
     qr.markers.forEach((m) => {
       if (m.x == null || m.y == null) return;
       const confirmed = m.status === "CONFIRMED";
-      // On fused map, skip aircraft-placeholder detections (not true sticker pose).
+      // Skip only true placeholders; keep qr_center_project / detect poses.
       if (fused && !confirmed && m.xy_source === "uav_placeholder") return;
       const [cx, cy] = mapToCanvas(m.x, m.y);
-      const r = metersToPx(confirmed ? 0.95 : 0.75);
+      const r = metersToPx(QR_RADIUS_M);
       ctx.save();
       ctx.globalAlpha = confirmed && fused ? 1.0 : m.stale ? 0.7 : 1.0;
       ctx.beginPath();
@@ -549,7 +614,9 @@
     drawRoute();
     drawRefPath();
     drawTrail();
+    drawQrPresetStars((snapshot && snapshot.qr) || qrLayer);
     drawQrMarkers((snapshot && snapshot.qr) || qrLayer);
+    drawFinalTargetMarker();
 
     const layers = (snapshot && snapshot.layers) || {};
     const hasGrid = !!(gridImg && gridMeta && layers.map && layers.map.grid_rev > 0);
@@ -564,9 +631,11 @@
     }
     const ugv = layers.ugv;
     if (ugv && ugv.pose) {
-      const deg = ugv.state === "DEGRADED";
-      drawBox(ugv.pose.x, ugv.pose.y, ugv.pose.yaw || 0, 1.0, 0.72, "#3ecfb2", deg);
-      drawPoseLabel(ugv.pose.x, ugv.pose.y, "小车", "#3ecfb2");
+      const stuck = Boolean(ugv.stuck);
+      const deg = !stuck && ugv.state === "DEGRADED";
+      const color = stuck ? "#e05a5a" : "#3ecfb2";
+      drawBox(ugv.pose.x, ugv.pose.y, ugv.pose.yaw || 0, 1.0, 0.72, color, deg);
+      drawPoseLabel(ugv.pose.x, ugv.pose.y, stuck ? "小车·卡住" : "小车", color);
     }
     updateViewRange();
     updateScrollbars();
@@ -603,12 +672,20 @@
   function updateCard(id, layer) {
     const card = document.getElementById(id);
     if (!card || !layer) return;
+    const stuck = Boolean(layer.stuck);
+    const displayState = stuck ? "STUCK" : (layer.display_state || layer.state);
     STATE_CLASS.forEach((s) => card.classList.remove(s));
-    card.classList.add(layer.state);
+    card.classList.add(displayState);
     const pill = card.querySelector("[data-state]");
-    pill.textContent = layer.state;
-    pill.className = "state-pill " + layer.state;
-    card.querySelector("[data-label]").textContent = layer.label || "";
+    pill.textContent = stuck ? "STUCK" : layer.state;
+    pill.className = "state-pill " + displayState;
+    let label = layer.label || "";
+    if (stuck) {
+      label = "卡住（跟线位移过小）";
+    } else if (id === "card-ugv" && layer.following) {
+      label = (label ? label + " · " : "") + "跟线中";
+    }
+    card.querySelector("[data-label]").textContent = label;
     const topic = card.querySelector("[data-topic]");
     if (topic) topic.textContent = layer.topic || "—";
     const source = card.querySelector("[data-source]");
@@ -624,9 +701,10 @@
     const trail = card.querySelector("[data-trail]");
     if (trail) trail.textContent = trailLabel();
     const warn = card.querySelector("[data-warning]");
-    if (layer.warning) {
+    const warnText = stuck ? (layer.stuck_detail || layer.warning || "小车卡住") : layer.warning;
+    if (warnText) {
       warn.hidden = false;
-      warn.textContent = layer.warning;
+      warn.textContent = warnText;
     } else {
       warn.hidden = true;
       warn.textContent = "";
@@ -761,6 +839,87 @@
     }
   }
 
+  function fmtXy(x, y) {
+    if (x == null || y == null || Number.isNaN(Number(x)) || Number.isNaN(Number(y))) {
+      return null;
+    }
+    return `(${Number(x).toFixed(3)}, ${Number(y).toFixed(3)})`;
+  }
+
+  function updateQrMatchTable(qr) {
+    const body = document.getElementById("qr-match-body");
+    if (!body) return;
+    const rows = (qr && Array.isArray(qr.match_table) && qr.match_table.length)
+      ? qr.match_table
+      : ((qr && Array.isArray(qr.known)) ? qr.known.map((k) => ({
+          content: k.content,
+          preset_x: k.x,
+          preset_y: k.y,
+          detected_x: null,
+          detected_y: null,
+          detected_status: null,
+          is_preset: true,
+        })) : []);
+    if (!rows.length) {
+      body.innerHTML = '<tr class="empty"><td colspan="3">尚无预设二维码</td></tr>';
+      return;
+    }
+    body.innerHTML = rows
+      .map((r) => {
+        const content = r.content || "—";
+        const preset = fmtXy(r.preset_x, r.preset_y);
+        const detected = fmtXy(r.detected_x, r.detected_y);
+        const isNew = r.is_preset === false;
+        const status = r.detected_status || "";
+        let detClass = "miss";
+        let detText = "—";
+        if (detected) {
+          detClass = status === "CONFIRMED" ? "hit-confirmed" : "hit-detected";
+          detText = detected;
+          if (status === "DETECTED") detText += " · 检出";
+          else if (status === "CONFIRMED") detText += " · 确认";
+        } else if (status) {
+          detText = "无坐标";
+        }
+        const contentCell = isNew
+          ? `<code title="未在预设中">${content}</code> <span class="miss">新</span>`
+          : `<code>${content}</code>`;
+        return `<tr class="${isNew ? "new-content" : ""}">
+          <td>${contentCell}</td>
+          <td class="${preset ? "" : "miss"}">${preset || (isNew ? "—" : "—")}</td>
+          <td class="${detClass}">${detText}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+
+  function updateFinalTargetBanner(ft) {
+    const banner = document.getElementById("final-target-banner");
+    const contentEl = document.getElementById("final-target-content");
+    const xyEl = document.getElementById("final-target-xy");
+    if (!banner) return;
+    finalTarget = ft && ft.content ? ft : null;
+    if (!finalTarget) {
+      banner.hidden = true;
+      banner.classList.add("empty");
+      if (contentEl) contentEl.textContent = "—";
+      if (xyEl) xyEl.textContent = "";
+      return;
+    }
+    banner.hidden = false;
+    banner.classList.remove("empty");
+    if (contentEl) contentEl.textContent = String(finalTarget.content);
+    if (xyEl) {
+      if (finalTarget.x != null && finalTarget.y != null) {
+        xyEl.textContent =
+          "map (" + Number(finalTarget.x).toFixed(3) + ", " + Number(finalTarget.y).toFixed(3) + ")";
+      } else {
+        xyEl.textContent = "";
+      }
+    }
+  }
+
   function updateQrCard(qr) {
     const card = document.getElementById("card-qr");
     if (!card) return;
@@ -801,6 +960,7 @@
           .join(" · ");
       }
     }
+    updateQrMatchTable(qr);
   }
 
   function applySnapshot(msg) {
@@ -856,6 +1016,9 @@
     }
     if (msg.flight) {
       flightProgress = msg.flight;
+    }
+    if (msg.final_target !== undefined) {
+      updateFinalTargetBanner(msg.final_target);
     }
     if (msg.p5) {
       p5Conclusion = msg.p5;

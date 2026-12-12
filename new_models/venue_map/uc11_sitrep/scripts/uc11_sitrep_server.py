@@ -74,6 +74,11 @@ DEFAULTS = {
     "uav_odom_topic": "/fmu/out/vehicle_odometry",
     "ugv_trail_min_dist_m": 0.05,
     "ugv_trail_max_points": 8000,
+    # Stuck detect (display-only): 0.5 Hz while /uc02/state is following.
+    "uc02_state_topic": "/uc02/state",
+    "ugv_stuck_hz": 0.5,
+    "ugv_stuck_min_dist_m": 0.05,
+    "ugv_stuck_follow_statuses": ["following"],
     "route_topic": "/uc09/route",
     "ref_path_topic": "/uc09/ref_path",
     "map_frozen_topic": "/uc08/map_frozen",
@@ -661,6 +666,7 @@ class SitrepNode:
         self.state_topic = str(cfg.get("state_topic") or "/uc10/state")
         self._flight_lock = threading.Lock()
         self._flight = None  # type: Optional[dict[str, Any]]
+        self._final_target = None  # type: Optional[dict[str, Any]]
         state_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
@@ -679,6 +685,24 @@ class SitrepNode:
         self._p5 = None  # type: Optional[dict[str, Any]]
         self.node.create_subscription(
             StdString, self.p5_state_topic, self._on_p5_state, state_qos
+        )
+
+        # UGV stuck detect (read-only): while uc02 is following, sample pose at
+        # 0.5 Hz; if motion < threshold mark stuck for the monitoring card.
+        self.uc02_state_topic = str(cfg.get("uc02_state_topic") or "/uc02/state")
+        self._ugv_stuck_hz = float(cfg.get("ugv_stuck_hz") or 0.5)
+        self._ugv_stuck_min_dist = float(cfg.get("ugv_stuck_min_dist_m") or 0.05)
+        follow_statuses = cfg.get("ugv_stuck_follow_statuses") or ["following"]
+        self._ugv_stuck_follow_statuses = {str(s).lower() for s in follow_statuses}
+        self._ugv_stuck_lock = threading.Lock()
+        self._uc02_follow_active = False
+        self._uc02_status = ""
+        self._ugv_stuck = False
+        self._ugv_stuck_detail = ""
+        self._ugv_stuck_last_pose: Optional[tuple[float, float]] = None
+        self._ugv_stuck_last_check = 0.0
+        self.node.create_subscription(
+            StdString, self.uc02_state_topic, self._on_uc02_state, state_qos
         )
 
         # P2b QR: Step A detections + Step B confirmed. Display only.
@@ -723,6 +747,7 @@ class SitrepNode:
             f"route={self.route_topic} ref_path={self.ref_path_topic} "
             f"map_frozen={self.map_frozen_topic} state={self.state_topic} "
             f"p5={self.p5_state_topic} "
+            f"uc02={self.uc02_state_topic} stuck_hz={self._ugv_stuck_hz} "
             f"qr_det={self.qr_detection_topic} qr_cfm={self.qr_confirmed_topic} "
             "publishers=0, no /map, no exported default grid"
         )
@@ -885,6 +910,7 @@ class SitrepNode:
         p2 = data.get("p2")
         if not isinstance(p2, dict):
             return
+        ft = data.get("final_target")
         with self._flight_lock:
             self._flight = {
                 "status": p2.get("status") or "idle",
@@ -898,12 +924,26 @@ class SitrepNode:
                 "mission_id": p2.get("mission_id") or "",
                 "route_id": p2.get("route_id") or "",
             }
+            if isinstance(ft, dict) and ft.get("content"):
+                self._final_target = {
+                    "content": str(ft.get("content")),
+                    "x": ft.get("x"),
+                    "y": ft.get("y"),
+                    "frame_id": str(ft.get("frame_id") or "map"),
+                    "mission_id": str(ft.get("mission_id") or ""),
+                }
 
     def flight_public(self) -> Optional[dict[str, Any]]:
         with self._flight_lock:
             if not self._flight:
                 return None
             return dict(self._flight)
+
+    def final_target_public(self) -> Optional[dict[str, Any]]:
+        with self._flight_lock:
+            if not self._final_target:
+                return None
+            return dict(self._final_target)
 
     def _on_p5_state(self, msg) -> None:
         # Display settled conclusions only (ALIGNED / delivered / failed). Never adjudicate.
@@ -996,39 +1036,59 @@ class SitrepNode:
         if not isinstance(ids, list):
             return
         with self._qr_lock:
-            for tid in ids:
-                tid = str(tid or "").strip()
-                if not tid.startswith("target_"):
-                    continue
-                prior = self._qr_prior_xy(tid)
-                if prior is None:
-                    continue
-                self._qr_markers[f"cfm:{tid}"] = {
-                    "detection_id": f"cache-{tid}",
-                    "status": "CONFIRMED",
-                    "label": tid,
-                    "target_id": tid,
-                    "x": float(prior[0]),
-                    "y": float(prior[1]),
-                    "xy_source": "venue_map_prior",
-                    "topic": "qr_confirmed_cache",
-                    "stamp_mono": time.monotonic(),
-                }
+            entries = data.get("markers") if isinstance(data, dict) else None
+            if isinstance(entries, list):
+                for ent in entries:
+                    if not isinstance(ent, dict):
+                        continue
+                    tid = str(ent.get("target_id") or "").strip()
+                    if not tid.startswith("target_"):
+                        continue
+                    if ent.get("x") is None or ent.get("y") is None:
+                        continue
+                    src = str(ent.get("xy_source") or "qr_center_project")
+                    if src == "venue_map_prior":
+                        continue  # discard old prior-based cache entries
+                    self._qr_markers[f"cfm:{tid}"] = {
+                        "detection_id": str(ent.get("detection_id") or f"cache-{tid}"),
+                        "status": "CONFIRMED",
+                        "label": tid,
+                        "target_id": tid,
+                        "x": float(ent["x"]),
+                        "y": float(ent["y"]),
+                        "xy_source": src,
+                        "topic": "qr_confirmed_cache",
+                        "stamp_mono": time.monotonic(),
+                    }
+                return
+            # Legacy id-only cache had prior poses — ignore (require projected xy).
 
     def _save_qr_confirmed_cache(self, ids: list[str] | None = None) -> None:
-        if ids is None:
-            with self._qr_lock:
-                ids = sorted(
+        with self._qr_lock:
+            markers = []
+            for m in self._qr_markers.values():
+                if m.get("status") != "CONFIRMED" or not m.get("target_id"):
+                    continue
+                if m.get("x") is None or m.get("y") is None:
+                    continue
+                if str(m.get("xy_source") or "") == "venue_map_prior":
+                    continue
+                markers.append(
                     {
-                        str(m.get("target_id"))
-                        for m in self._qr_markers.values()
-                        if m.get("status") == "CONFIRMED" and m.get("target_id")
+                        "target_id": str(m.get("target_id")),
+                        "detection_id": m.get("detection_id"),
+                        "x": float(m["x"]),
+                        "y": float(m["y"]),
+                        "xy_source": str(m.get("xy_source") or "qr_center_project"),
                     }
                 )
+            markers.sort(key=lambda e: e["target_id"])
+            confirmed = [e["target_id"] for e in markers]
         try:
             self._qr_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"confirmed": confirmed, "markers": markers}
             self._qr_cache_path.write_text(
-                json.dumps({"confirmed": list(ids)}, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         except OSError:
@@ -1063,11 +1123,15 @@ class SitrepNode:
                     marker["y"] = float(y)
                     marker["xy_source"] = xy_source
             else:
+                hint = data.get("payload_hint") or data.get("payload") or None
+                if hint is not None:
+                    hint = str(hint).strip() or None
                 marker = {
                     "detection_id": det_id,
                     "status": "DETECTED",
                     "label": "QR 检出",
-                    "target_id": None,
+                    "target_id": hint,
+                    "payload": hint,
                     "x": float(x) if x is not None else None,
                     "y": float(y) if y is not None else None,
                     "xy_source": xy_source,
@@ -1096,11 +1160,8 @@ class SitrepNode:
         x = data.get("x")
         y = data.get("y")
         xy_source = str(data.get("xy_source") or "none")
-        prior = self._qr_prior_xy(target_id)
-        if prior is not None:
-            x, y = prior
-            xy_source = "venue_map_prior"
-        elif x is None or y is None:
+        # Keep recognition-time xy from /uc07 (qr_center_project). Do not snap to priors.
+        if x is None or y is None:
             hint = self._uav_xy_hint()
             if hint is not None:
                 x, y = hint
@@ -1112,6 +1173,7 @@ class SitrepNode:
                 "status": "CONFIRMED",
                 "label": target_id,
                 "target_id": target_id,
+                "payload": target_id,
                 "x": float(x) if x is not None else None,
                 "y": float(y) if y is not None else None,
                 "xy_source": xy_source,
@@ -1169,12 +1231,6 @@ class SitrepNode:
                     for k, v in marker.items()
                     if k != "stamp_mono"
                 }
-                tid = str(item.get("target_id") or "")
-                if item.get("status") == "CONFIRMED" and tid:
-                    prior = self._qr_prior_xy(tid)
-                    if prior is not None:
-                        item["x"], item["y"] = float(prior[0]), float(prior[1])
-                        item["xy_source"] = "venue_map_prior"
                 # Fused map: only show map-frame positions (skip flight-path placeholders).
                 if fused_view and item.get("status") != "CONFIRMED":
                     if item.get("xy_source") == "uav_placeholder":
@@ -1200,6 +1256,60 @@ class SitrepNode:
             state = "LIVE" if any(not m.get("stale") for m in markers) else "DEGRADED"
         if fused_view and n_cfm:
             state = "LIVE"
+        known = [
+            {"content": tid, "x": float(xy[0]), "y": float(xy[1])}
+            for tid, xy in sorted(self._qr_known.items())
+        ]
+        # Match table: presets first; decoded content not in presets appends new rows.
+        by_content: dict[str, dict[str, Any]] = {}
+        for row in known:
+            by_content[row["content"]] = {
+                "content": row["content"],
+                "preset_x": row["x"],
+                "preset_y": row["y"],
+                "detected_x": None,
+                "detected_y": None,
+                "detected_status": None,
+                "xy_source": None,
+                "is_preset": True,
+            }
+        # Prefer CONFIRMED over DETECTED when filling detected xy.
+        ordered = sorted(
+            markers,
+            key=lambda m: (0 if m.get("status") == "CONFIRMED" else 1),
+        )
+        for m in ordered:
+            content = str(m.get("payload") or m.get("target_id") or "").strip()
+            if not content:
+                continue
+            if content not in by_content:
+                by_content[content] = {
+                    "content": content,
+                    "preset_x": None,
+                    "preset_y": None,
+                    "detected_x": None,
+                    "detected_y": None,
+                    "detected_status": None,
+                    "xy_source": None,
+                    "is_preset": False,
+                }
+            row = by_content[content]
+            # Do not overwrite a confirmed fill with a weaker detection.
+            if row.get("detected_status") == "CONFIRMED" and m.get("status") != "CONFIRMED":
+                continue
+            if m.get("x") is None or m.get("y") is None:
+                if row.get("detected_x") is None:
+                    row["detected_status"] = m.get("status")
+                    row["xy_source"] = m.get("xy_source")
+                continue
+            row["detected_x"] = float(m["x"])
+            row["detected_y"] = float(m["y"])
+            row["detected_status"] = m.get("status")
+            row["xy_source"] = m.get("xy_source")
+        match_table = sorted(
+            by_content.values(),
+            key=lambda r: (not r.get("is_preset"), str(r.get("content") or "")),
+        )
         return {
             "state": state,
             "topic_detection": self.qr_detection_topic,
@@ -1208,6 +1318,8 @@ class SitrepNode:
             "detected_count": n_det,
             "confirmed_count": n_cfm,
             "markers": markers,
+            "known": known,
+            "match_table": match_table,
             "fused_view": fused_view,
             "label": (
                 (
@@ -1391,12 +1503,88 @@ class SitrepNode:
         self._refresh_publisher_info()
         self._update_uav(now)
         self._update_ugv_from_tf(now)
+        self._tick_ugv_stuck(now)
         for name, layer in self.layers.items():
             with layer.lock:
                 if self.archived:
                     layer.state = "ARCHIVED"
                     continue
                 layer.tick(now, self.freshness_s)
+
+    def _on_uc02_state(self, msg) -> None:
+        """Gate stuck detection on A-side follow activity. Display only."""
+        try:
+            data = json.loads(msg.data)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        status = str(data.get("status") or "").lower()
+        following = bool(data.get("following")) or status in self._ugv_stuck_follow_statuses
+        with self._ugv_stuck_lock:
+            was_active = self._uc02_follow_active
+            self._uc02_status = status
+            self._uc02_follow_active = following
+            if not following:
+                self._ugv_stuck = False
+                self._ugv_stuck_detail = ""
+                self._ugv_stuck_last_pose = None
+                self._ugv_stuck_last_check = 0.0
+            elif not was_active:
+                # Rising edge of follow: reset baseline so we don't flash immediately.
+                self._ugv_stuck = False
+                self._ugv_stuck_detail = ""
+                self._ugv_stuck_last_pose = None
+                self._ugv_stuck_last_check = 0.0
+
+    def _tick_ugv_stuck(self, now: float) -> None:
+        """0.5 Hz stuck check while following: little pose motion → stuck."""
+        period = 1.0 / max(self._ugv_stuck_hz, 0.1)
+        with self._ugv_stuck_lock:
+            if not self._uc02_follow_active:
+                return
+            if self._ugv_stuck_last_check and (now - self._ugv_stuck_last_check) < period:
+                return
+            layer = self.layers.get("ugv")
+            pose = None
+            if layer is not None:
+                with layer.lock:
+                    pose = layer.pose
+            if not pose:
+                self._ugv_stuck_last_check = now
+                return
+            try:
+                xy = (float(pose["x"]), float(pose["y"]))
+            except (KeyError, TypeError, ValueError):
+                self._ugv_stuck_last_check = now
+                return
+            prev = self._ugv_stuck_last_pose
+            self._ugv_stuck_last_pose = xy
+            self._ugv_stuck_last_check = now
+            if prev is None:
+                return
+            dist = math.hypot(xy[0] - prev[0], xy[1] - prev[1])
+            if dist < self._ugv_stuck_min_dist:
+                self._ugv_stuck = True
+                self._ugv_stuck_detail = (
+                    f"跟线中位移 {dist:.3f} m / {period:.1f} s "
+                    f"(<{self._ugv_stuck_min_dist:.2f} m)"
+                )
+            else:
+                self._ugv_stuck = False
+                self._ugv_stuck_detail = ""
+
+    def ugv_stuck_public(self) -> dict[str, Any]:
+        with self._ugv_stuck_lock:
+            return {
+                "stuck": bool(self._ugv_stuck),
+                "detail": self._ugv_stuck_detail,
+                "following": bool(self._uc02_follow_active),
+                "uc02_status": self._uc02_status,
+                "topic": self.uc02_state_topic,
+                "hz": self._ugv_stuck_hz,
+                "min_dist_m": self._ugv_stuck_min_dist,
+            }
 
     def _update_ugv_from_tf(self, now: float):
         """Prefer TF map→ugv/base_link when available (already in map)."""
@@ -1591,6 +1779,20 @@ class SitrepNode:
                         "png_b64": layer.grid_png_b64,
                         "meta": layer.grid_meta,
                     }
+        # Attach stuck flag onto ugv layer for the monitoring card flash.
+        stuck = self.ugv_stuck_public()
+        ugv_pub = layers_out.get("ugv")
+        if isinstance(ugv_pub, dict):
+            ugv_pub["stuck"] = stuck["stuck"]
+            ugv_pub["stuck_detail"] = stuck["detail"]
+            ugv_pub["following"] = stuck["following"]
+            ugv_pub["uc02_status"] = stuck["uc02_status"]
+            if stuck["stuck"]:
+                ugv_pub["warning"] = stuck["detail"] or "小车卡住"
+                # Keep LIVE/DEGRADED lifecycle, but expose a display state for UI.
+                ugv_pub["display_state"] = "STUCK"
+            else:
+                ugv_pub["display_state"] = ugv_pub.get("state")
         snap = {
             "type": "snapshot",
             "wall": time.time(),
@@ -1627,8 +1829,10 @@ class SitrepNode:
         snap["route"] = self.route_public()
         snap["ref_path"] = self.ref_path_public()
         snap["flight"] = self.flight_public()
+        snap["final_target"] = self.final_target_public()
         snap["p5"] = self.p5_public()
         snap["qr"] = self.qr_public()
+        snap["ugv_stuck"] = stuck
         return snap
 
     def grid_if_newer(self, last_rev: int):
@@ -1809,6 +2013,10 @@ def build_snapshot(include_grid: bool = False) -> dict[str, Any]:
         ugv["label"] = "无数据"
         ugv["name"] = "ugv"
         ugv["topic"] = CFG.get("ugv_odom_topic", "/ugv/odom")
+        ugv["stuck"] = False
+        ugv["stuck_detail"] = ""
+        ugv["following"] = False
+        ugv["display_state"] = ugv.get("state")
         mp = dict(empty_layer)
         mp["name"] = "map"
         return {
@@ -1840,6 +2048,7 @@ def build_snapshot(include_grid: bool = False) -> dict[str, Any]:
             "ref_path": None,
             "map_frozen": False,
             "flight": None,
+            "final_target": None,
             "p5": None,
             "qr": {
                 "state": "SUBSCRIBING",
@@ -1851,6 +2060,8 @@ def build_snapshot(include_grid: bool = False) -> dict[str, Any]:
                 "detected_count": 0,
                 "confirmed_count": 0,
                 "markers": [],
+                "known": [],
+                "match_table": [],
                 "label": "尚未收到 QR 检出/确认",
             },
         }

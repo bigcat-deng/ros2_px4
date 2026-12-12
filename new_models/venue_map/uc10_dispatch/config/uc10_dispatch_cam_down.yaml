@@ -36,3 +36,6 @@ aircraft_xy: [-0.1668, 15.9527]
 # C still never publishes /ugv/cmd_vel.
 map_frozen_topic: /uc08/map_frozen
 ref_path_topic: /uc09/ref_path
+
+# Final post-route hover target (random pick at self-check)
+qr_known_targets_file: /home/deng/venue_map/p2b_qr/config/known_targets.yaml
