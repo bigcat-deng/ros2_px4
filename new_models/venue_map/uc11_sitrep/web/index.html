@@ -28,6 +28,7 @@
           <span id="final-target-content" class="ft-content">—</span>
           <span id="final-target-xy" class="ft-xy"></span>
         </div>
+        <div id="nav-toast" class="nav-toast" hidden role="status" aria-live="polite"></div>
         <div class="map-toolbar">
           <button type="button" id="btn-zoom-in" title="放大">+</button>
           <button type="button" id="btn-zoom-out" title="缩小">−</button>
@@ -89,7 +90,7 @@
             <div><dt>位姿 (map)</dt><dd data-pose>—</dd></div>
             <div><dt>新鲜度</dt><dd data-age>—</dd></div>
             <div><dt>轨迹</dt><dd data-trail>尚未记录</dd></div>
-            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 参考路径。跟线中 0.5 Hz 检测卡住 → 状态 <code>STUCK</code> 红闪。</p>
+            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 意图；品红实线 = 当前执行路径（含重规划）。底图优先 <code>/ugv/map_fused</code>。补全/重规划有顶部提示。跟线中 0.5 Hz 卡住 → <code>STUCK</code> 红闪。</p>
             <div><dt>丢弃帧</dt><dd data-dropped>0</dd></div>
           </dl>
           <p class="trail-actions">
@@ -126,7 +127,7 @@
             <div><dt>点数</dt><dd data-n-points>—</dd></div>
             <div><dt>长度</dt><dd data-length>—</dd></div>
           </dl>
-          <p class="hint">P3 橙虚线：只订阅 <code>/uc09/ref_path</code>。放行后看 UGV 卡青绿实线是否贴齐虚线（P4 Nav2）。本节点不发 /ugv/cmd_vel。</p>
+          <p class="hint">P3 橙虚线：只订阅 <code>/uc09/ref_path</code>。品红实线为 <code>/uc02/follow_path</code>（重规划后更新）。本节点不发 /ugv/cmd_vel。</p>
         </article>
 
         <article class="card" id="card-p5" data-layer="p5">
@@ -266,7 +267,7 @@
     <p class="dispatch-foot">本区请求默认发往同一主机 8092 端口的调度进程。不发布 /ugv/cmd_vel 或任何飞控 setpoint。「放行」仅经 /uc10/cmd 下发 RELEASE_CMD。</p>
   </section>
 
-  <script src="sitrep.js?v=final-qr-detect-20261212"></script>
+  <script src="sitrep.js?v=estimate-after-flight-20261212"></script>
   <script src="dispatch_panel.js"></script>
 </body>
 </html>

@@ -37,10 +37,14 @@
   let trailClearedGen = -1;
   let cruiseRoute = null;
   let refPath = null;
+  let followPath = null;
+  let followPathFlashUntil = 0;
   let flightProgress = null;
   let finalTarget = null;
   let p5Conclusion = null;
   let qrLayer = null;
+  let lastMapEventSeq = 0;
+  let toastTimer = null;
 
   const STATE_CLASS = ["OFF", "SUBSCRIBING", "LIVE", "DEGRADED", "ARCHIVED", "STUCK"];
 
@@ -405,6 +409,60 @@
     ctx.restore();
   }
 
+  function drawFollowPath() {
+    if (!followPath || !Array.isArray(followPath.points) || followPath.points.length < 2) {
+      return;
+    }
+    const pts = followPath.points;
+    const flash = performance.now() < followPathFlashUntil;
+    ctx.save();
+    ctx.strokeStyle = flash ? "rgba(255, 120, 220, 1)" : "rgba(220, 90, 200, 0.95)";
+    ctx.lineWidth = Math.max(uiPx(flash ? 4 : 2.5), metersToPx(flash ? 0.2 : 0.12));
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const [x, y] = mapToCanvas(p[0], p[1]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function showNavToast(text, kind) {
+    const el = document.getElementById("nav-toast");
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = false;
+    el.classList.toggle("replan", kind === "path_replanned");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 4500);
+  }
+
+  function handleMapEvents(events) {
+    if (!Array.isArray(events) || !events.length) return;
+    events.forEach((ev) => {
+      const seq = Number(ev.seq || 0);
+      if (seq && seq <= lastMapEventSeq) return;
+      if (seq) lastMapEventSeq = Math.max(lastMapEventSeq, seq);
+      const t = ev.type || (ev.detail && ev.detail.type);
+      if (t === "map_fused") {
+        const n = (ev.detail && ev.detail.cells_added) || "";
+        showNavToast(
+          n ? `地图已补全（激光融合 +${n} 格）` : "地图已补全（激光融合）",
+          "map_fused"
+        );
+      } else if (t === "path_replanned") {
+        showNavToast("路径已重规划", "path_replanned");
+        followPathFlashUntil = performance.now() + 4000;
+      }
+    });
+  }
+
   function drawChevron(x, y, yaw, color, sizeM, degraded) {
     const [cx, cy] = mapToCanvas(x, y);
     const len = metersToPx(sizeM);
@@ -530,6 +588,8 @@
       if (m.x == null || m.y == null) return;
       const confirmed = m.status === "CONFIRMED";
       // Skip only true placeholders; keep qr_center_project / detect poses.
+      // Stale rings stay visible for this mission (dimmed); cross-mission
+      // leftovers are cleared server-side on self-check / P2 start.
       if (fused && !confirmed && m.xy_source === "uav_placeholder") return;
       const [cx, cy] = mapToCanvas(m.x, m.y);
       const r = metersToPx(QR_RADIUS_M);
@@ -613,6 +673,7 @@
     drawOccupancy();
     drawRoute();
     drawRefPath();
+    drawFollowPath();
     drawTrail();
     drawQrPresetStars((snapshot && snapshot.qr) || qrLayer);
     drawQrMarkers((snapshot && snapshot.qr) || qrLayer);
@@ -1036,6 +1097,16 @@
     } else if (msg.ref_path == null) {
       // Cleared after map_frozen=false / new cruise — drop dashed overlay.
       refPath = null;
+    }
+    if (msg.follow_path && Array.isArray(msg.follow_path.points) && msg.follow_path.points.length >= 2) {
+      const prevRev = followPath && followPath.rev;
+      followPath = msg.follow_path;
+      if (prevRev != null && msg.follow_path.rev != null && msg.follow_path.rev !== prevRev) {
+        followPathFlashUntil = performance.now() + 2500;
+      }
+    }
+    if (Array.isArray(msg.map_events) && msg.map_events.length) {
+      handleMapEvents(msg.map_events);
     }
     if (msg.flight) {
       flightProgress = msg.flight;

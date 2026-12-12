@@ -62,6 +62,10 @@ DEFAULTS = {
     "fused_map_topic": "/uc08/map",
     "prefer_fused_map": True,
     "prefer_wp_scan": True,
+    "ugv_fused_map_topic": "/ugv/map_fused",
+    "prefer_ugv_fused_map": True,
+    "follow_path_topic": "/uc02/follow_path",
+    "map_events_topic": "/ugv/map_events",
     "ugv_odom_topic": "/ugv/odom",
     "ugv_base_frame": "ugv/base_link",
     "ugv_odom_frame": "ugv/odom",
@@ -300,6 +304,8 @@ class Layer:
             delay = "未知时延" if age is None else f"{age:.1f} s"
             return f"最后已知值 + 时延 {delay}"
         if self.state == "LIVE":
+            if self.name == "map" and "车载融合" in (self.source or ""):
+                return "车载融合补全图（最新）"
             if self.name == "map" and "冻结" in (self.source or ""):
                 return "冻结图 v0（最新）"
             if self.name == "map" and "融合" in (self.source or ""):
@@ -524,7 +530,17 @@ class SitrepNode:
         self.fused_map_topic = str(cfg.get("fused_map_topic") or "/uc08/map")
         self.prefer_fused_map = bool(cfg.get("prefer_fused_map", True))
         self.prefer_wp_scan = bool(cfg.get("prefer_wp_scan", True))
-        self._map_mode = "live"  # live | wp_scan | fused
+        self.ugv_fused_map_topic = str(
+            cfg.get("ugv_fused_map_topic") or "/ugv/map_fused"
+        ).strip()
+        self.prefer_ugv_fused_map = bool(cfg.get("prefer_ugv_fused_map", True))
+        self.follow_path_topic = str(
+            cfg.get("follow_path_topic") or "/uc02/follow_path"
+        ).strip()
+        self.map_events_topic = str(
+            cfg.get("map_events_topic") or "/ugv/map_events"
+        ).strip()
+        self._map_mode = "live"  # live | wp_scan | fused | ugv_fused
         self.ugv_odom_topic = str(cfg["ugv_odom_topic"])
         self.ugv_base_frame = str(cfg["ugv_base_frame"])
         self.ugv_odom_frame = str(cfg["ugv_odom_frame"])
@@ -605,6 +621,17 @@ class SitrepNode:
             self.node.create_subscription(
                 OccupancyGrid, self.fused_map_topic, self._on_fused_grid, grid_qos
             )
+        if (
+            self.ugv_fused_map_topic
+            and self.ugv_fused_map_topic != self.map_topic
+            and self.ugv_fused_map_topic != self.fused_map_topic
+        ):
+            self.node.create_subscription(
+                OccupancyGrid,
+                self.ugv_fused_map_topic,
+                self._on_ugv_fused_grid,
+                grid_qos,
+            )
         self.node.create_subscription(
             Odometry, self.ugv_odom_topic, self._on_ugv_odom, ugv_qos
         )
@@ -667,6 +694,9 @@ class SitrepNode:
         self._flight_lock = threading.Lock()
         self._flight = None  # type: Optional[dict[str, Any]]
         self._final_target = None  # type: Optional[dict[str, Any]]
+        self._qr_sc_mission_id = ""  # last self-check mission that cleared estimates
+        self._qr_p2_mission_id = ""  # last P2 mission that cleared estimates
+        self._qr_p2_flying = False  # only accept /uc07 estimates while P2 flying
         state_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
@@ -705,6 +735,25 @@ class SitrepNode:
             StdString, self.uc02_state_topic, self._on_uc02_state, state_qos
         )
 
+        # P4 exec path + fuse/replan events (subscribe-only).
+        from nav_msgs.msg import Path as NavPath
+
+        self._follow_path_lock = threading.Lock()
+        self._follow_path = None  # type: Optional[dict[str, Any]]
+        self._follow_path_rev = 0
+        self._follow_path_wall = None  # type: Optional[float]
+        self._events_lock = threading.Lock()
+        self._map_events: list[dict[str, Any]] = []
+        self._map_events_seq = 0
+        if self.follow_path_topic:
+            self.node.create_subscription(
+                NavPath, self.follow_path_topic, self._on_follow_path, route_qos
+            )
+        if self.map_events_topic:
+            self.node.create_subscription(
+                StdString, self.map_events_topic, self._on_map_event, state_qos
+            )
+
         # P2b QR: Step A detections + Step B confirmed. Display only.
         self.qr_detection_topic = str(
             cfg.get("qr_detection_topic") or "/uc07/detection"
@@ -731,7 +780,10 @@ class SitrepNode:
                 )
             )
         ).expanduser()
-        self._load_qr_confirmed_cache()
+        # Do NOT restore projected/estimate markers at boot. Priors come from
+        # known_targets (gold stars). Red estimate rings appear only after this
+        # flight's /uc07 detections. Confirmed cache is kept on disk for optional
+        # fused-map restore after map_frozen=true (see _on_map_frozen).
         self.node.create_subscription(
             StdString, self.qr_detection_topic, self._on_qr_detection, state_qos
         )
@@ -743,7 +795,9 @@ class SitrepNode:
         self.node.get_logger().info(
             "uc11_sitrep started (subscribe-only). "
             f"wp_scan={self.map_topic} fallback={self.fallback_map_topic or '(off)'} "
-            f"fused={self.fused_map_topic} ugv={self.ugv_odom_topic} "
+            f"fused={self.fused_map_topic} ugv_fused={self.ugv_fused_map_topic} "
+            f"follow_path={self.follow_path_topic} events={self.map_events_topic} "
+            f"ugv={self.ugv_odom_topic} "
             f"route={self.route_topic} ref_path={self.ref_path_topic} "
             f"map_frozen={self.map_frozen_topic} state={self.state_topic} "
             f"p5={self.p5_state_topic} "
@@ -863,6 +917,10 @@ class SitrepNode:
         was = self._map_frozen
         self._map_frozen = frozen
         self._map_frozen_wall = time.time()
+        if frozen and not was:
+            # Fused product ready: restore this-run confirmed solids if sitrep
+            # restarted after fuse (disk cache). Never used before freeze.
+            self._load_qr_confirmed_cache()
         if frozen and self.prefer_frozen_label and self._map_mode == "fused":
             # Relabel fused layer if freeze latch arrives after the first grid.
             layer = self.layers["map"]
@@ -911,6 +969,29 @@ class SitrepNode:
         if not isinstance(p2, dict):
             return
         ft = data.get("final_target")
+        # New self-check or new P2 flight → drop leftover estimate markers.
+        # Gold prior stars (qr.known) stay; only /uc07 estimates are cleared.
+        sc_mid = ""
+        if isinstance(ft, dict):
+            sc_mid = str(ft.get("mission_id") or "").strip()
+        p2_mid = str(p2.get("mission_id") or "").strip()
+        p2_status = str(p2.get("status") or "")
+        self._qr_p2_flying = p2_status == "flying"
+        clear_est = False
+        if sc_mid and sc_mid != self._qr_sc_mission_id:
+            self._qr_sc_mission_id = sc_mid
+            clear_est = True
+        if p2_mid and p2_mid != self._qr_p2_mission_id and self._qr_p2_flying:
+            self._qr_p2_mission_id = p2_mid
+            clear_est = True
+        # Keep this-flight estimates after P2 done for review; clear only on
+        # new self-check / new START (above). Gate new /uc07 while not flying.
+        if clear_est:
+            self._clear_qr_markers()
+            self.node.get_logger().info(
+                f"cleared QR estimate markers (priors kept) sc={sc_mid or '-'} "
+                f"p2={p2_mid or '-'} status={p2_status}"
+            )
         with self._flight_lock:
             self._flight = {
                 "status": p2.get("status") or "idle",
@@ -1103,6 +1184,9 @@ class SitrepNode:
             pass
 
     def _on_qr_detection(self, msg) -> None:
+        # Estimates only during this P2 flight (priors may show anytime).
+        if not self._qr_p2_flying:
+            return
         try:
             data = json.loads(msg.data)
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -1155,6 +1239,10 @@ class SitrepNode:
             self._trim_qr_locked()
 
     def _on_qr_confirmed(self, msg) -> None:
+        # Confirmed estimate rings also only during / after this flight's scan path.
+        # Before P2 flying, ignore so boot/self-check do not paint prior-run confirms.
+        if not self._qr_p2_flying and not self._map_frozen:
+            return
         try:
             data = json.loads(msg.data)
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -1250,6 +1338,9 @@ class SitrepNode:
                     item["stale"] = False
                 else:
                     item["stale"] = age > self.qr_freshness_s
+                # Keep this-mission estimates even after freshness timeout (dimmed).
+                # Cross-mission leftovers are removed by _clear_qr_markers on
+                # self-check / P2 start; boot does not restore estimate cache.
                 markers.append(item)
         markers.sort(
             key=lambda m: (
@@ -1343,6 +1434,8 @@ class SitrepNode:
 
         # Hover-style per-WP occupancy from uc08 (same product as saved wpXX).
         # During cruise always prefer wp_scan over a prior fused latch.
+        if self.prefer_ugv_fused_map and self._map_mode == "ugv_fused":
+            return
         if (
             self.prefer_fused_map
             and self._map_mode == "fused"
@@ -1353,6 +1446,8 @@ class SitrepNode:
 
     def _on_fallback_grid(self, msg):
         # Live OccupancyGrid only until first hover wp_scan (or when fused locked).
+        if self.prefer_ugv_fused_map and self._map_mode == "ugv_fused":
+            return
         if (
             self.prefer_fused_map
             and self._map_mode == "fused"
@@ -1370,7 +1465,76 @@ class SitrepNode:
         # Ignores stale transient_local /uc08/map from a prior process.
         if not self._map_frozen:
             return
+        if self.prefer_ugv_fused_map and self._map_mode == "ugv_fused":
+            return
         self._ingest_grid(msg, source_topic=self.fused_map_topic, mode="fused")
+
+    def _on_ugv_fused_grid(self, msg):
+        # Aircraft baseline + UGV lidar fills. Prefer once the fuse node publishes.
+        if not self.prefer_ugv_fused_map:
+            return
+        self._ingest_grid(
+            msg, source_topic=self.ugv_fused_map_topic, mode="ugv_fused"
+        )
+
+    def _on_follow_path(self, msg) -> None:
+        pts = []
+        for pose in msg.poses or []:
+            pts.append(
+                [float(pose.pose.position.x), float(pose.pose.position.y)]
+            )
+        if len(pts) < 2:
+            return
+        with self._follow_path_lock:
+            self._follow_path = {
+                "points": pts,
+                "n_points": len(pts),
+                "frame_id": (msg.header.frame_id or "map").strip() or "map",
+                "topic": self.follow_path_topic,
+            }
+            self._follow_path_rev += 1
+            self._follow_path_wall = time.time()
+
+    def follow_path_public(self) -> Optional[dict[str, Any]]:
+        with self._follow_path_lock:
+            if not self._follow_path:
+                return None
+            out = dict(self._follow_path)
+            out["rev"] = self._follow_path_rev
+            out["age_s"] = (
+                None
+                if self._follow_path_wall is None
+                else max(0.0, time.time() - self._follow_path_wall)
+            )
+            return out
+
+    def _on_map_event(self, msg) -> None:
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict):
+            return
+        etype = str(data.get("type") or "")
+        if etype not in ("map_fused", "path_replanned"):
+            return
+        event = {
+            "type": etype,
+            "t": float(data.get("t") or time.time()),
+            "detail": data,
+            "wall": time.time(),
+        }
+        with self._events_lock:
+            self._map_events_seq += 1
+            event["seq"] = self._map_events_seq
+            self._map_events.append(event)
+            # Keep a short ring for late WS clients.
+            if len(self._map_events) > 20:
+                self._map_events = self._map_events[-20:]
+
+    def drain_map_events(self, after_seq: int = 0) -> list[dict[str, Any]]:
+        with self._events_lock:
+            return [e for e in self._map_events if int(e.get("seq") or 0) > after_seq]
 
     def _ingest_grid(self, msg, source_topic: str, mode: str):
         now = time.monotonic()
@@ -1417,7 +1581,10 @@ class SitrepNode:
             layer.grid_rev += 1
             layer.topic = source_topic
             src_label = source_topic
-            if mode == "fused":
+            if mode == "ugv_fused":
+                src_label = f"{source_topic}（车载融合补全）"
+                self._map_mode = "ugv_fused"
+            elif mode == "fused":
                 if self.prefer_frozen_label and self._map_frozen:
                     src_label = f"{source_topic}（冻结图 v0）"
                 else:
@@ -1727,7 +1894,9 @@ class SitrepNode:
 
     def _refresh_publisher_info(self):
         try:
-            if self._map_mode == "fused" and self.prefer_fused_map:
+            if self._map_mode == "ugv_fused" and self.prefer_ugv_fused_map:
+                map_topic = self.ugv_fused_map_topic
+            elif self._map_mode == "fused" and self.prefer_fused_map:
                 map_topic = self.fused_map_topic
             elif self._map_mode == "wp_scan" and self.prefer_wp_scan:
                 map_topic = self.map_topic
@@ -1825,6 +1994,9 @@ class SitrepNode:
             "map_frozen": bool(self._map_frozen),
             "map_frozen_topic": self.map_frozen_topic,
             "fused_map_topic": self.fused_map_topic,
+            "ugv_fused_map_topic": self.ugv_fused_map_topic,
+            "follow_path_topic": self.follow_path_topic,
+            "map_events_topic": self.map_events_topic,
             "live_map_topic": self.map_topic,
             "wp_scan_topic": self.map_topic,
             "fallback_map_topic": self.fallback_map_topic,
@@ -1836,6 +2008,18 @@ class SitrepNode:
         snap.update(self.trail_payload(include_full=include_grid))
         snap["route"] = self.route_public()
         snap["ref_path"] = self.ref_path_public()
+        snap["follow_path"] = self.follow_path_public()
+        snap["map_events"] = self.drain_map_events(0) if include_grid else []
+        # Incremental events: broadcast loop will replace with delta via hub;
+        # keep last few on every snap so UI can pick up without include_grid.
+        if not include_grid:
+            with self._events_lock:
+                snap["map_events"] = list(self._map_events[-5:])
+                snap["map_events_seq"] = self._map_events_seq
+        else:
+            snap["map_events_seq"] = (
+                self._map_events[-1]["seq"] if self._map_events else 0
+            )
         snap["flight"] = self.flight_public()
         snap["final_target"] = self.final_target_public()
         snap["p5"] = self.p5_public()
