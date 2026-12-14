@@ -10,9 +10,9 @@ Listens for:
 Builds a densified nav_msgs/Path and sends FollowPath to controller_server.
 When fused obstacles intersect the remaining path, ComputePathToPose detour
 then re-FollowPath onto the orange suffix. On confirmed stuck: Tier-2 escape
-(reverse ~1 body length → max free LaserScan sector → drive half clear depth)
-then replan. Publishes path_replanned / escape_attempt on /uc02/state and
-/ugv/map_events (sitrep toast: 尝试脱困).
+(reverse ~1 body length → spin nose toward follow direction for front lidar →
+settle scan/map fuse → replan → resume FollowPath). Publishes path_replanned /
+escape_attempt on /uc02/state and /ugv/map_events (sitrep toast: 尝试脱困).
 
 Falls back to NavigateThroughPoses when --mode through_poses.
 Never published by C; only this A-side node may drive /ugv/cmd_vel via Nav2.
@@ -34,7 +34,6 @@ from geometry_msgs.msg import Point, PoseStamped, Quaternion
 from nav2_msgs.action import (
     BackUp,
     ComputePathToPose,
-    DriveOnHeading,
     FollowPath,
     NavigateThroughPoses,
     Spin,
@@ -274,9 +273,6 @@ class Uc02Nav2Follow(Node):
         )
         self._backup_client = ActionClient(self, BackUp, "backup", callback_group=self._cb)
         self._spin_client = ActionClient(self, Spin, "spin", callback_group=self._cb)
-        self._drive_client = ActionClient(
-            self, DriveOnHeading, "drive_on_heading", callback_group=self._cb
-        )
         self._clear_local = self.create_client(
             ClearEntireCostmap,
             "/local_costmap/clear_entirely_local_costmap",
@@ -741,14 +737,18 @@ class Uc02Nav2Follow(Node):
         reason: str,
     ) -> tuple[bool, Optional[list[list[float]]], str]:
         self._publish_state("recovering", f"replan ({reason})")
-        # Stuck → Tier-2 escape (body reverse + max free sector), then replan.
-        # obstacle_on_path → replan only (no reverse-in-place).
+        # Stuck → Tier-2 escape (reverse → face follow dir → scan settle), then
+        # replan + resume FollowPath. obstacle_on_path → replan only.
         if reason == "stuck":
             escaped = self._do_escape(orange)
             if not escaped:
-                self.get_logger().warn("escape failed — fall back to short Backup/Spin")
+                self.get_logger().warn("escape failed — fall back to short Backup + face path")
                 self._do_backup(self.backup_m)
-                self._do_spin(-self.spin_rad)
+                yaw = self._prefer_yaw_robot(orange)
+                if yaw is not None:
+                    self._do_spin(yaw)
+                else:
+                    self._do_spin(-self.spin_rad)
 
         if self._odom_xy is not None:
             orange_now = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
@@ -878,102 +878,56 @@ class Uc02Nav2Follow(Node):
         # Behind the robot: |yaw| > ~2.4 rad (~138 deg).
         return max(0.0, self._scan_clear_depth(scan, math.pi, 0.7) - 0.15)
 
-    def _best_free_sector(
-        self,
-        scan: LaserScan,
-        prefer_yaw_robot: Optional[float],
-    ) -> Optional[tuple[float, float, float]]:
-        """Largest free angular sector.
-
-        Returns (bisector_yaw_robot, clear_depth_m, sector_width_rad) or None.
-        Clear ray: finite range >= escape_min_clear_m (or +inf).
-        """
-        n = len(scan.ranges)
-        if n < 8:
-            return None
-        clear = [False] * n
-        depth = [0.0] * n
-        thr = max(float(self.escape_min_clear_m), float(scan.range_min))
-        for i, r in enumerate(scan.ranges):
-            if r is None:
-                continue
-            rf = float(r)
-            if math.isfinite(rf) and rf >= thr:
-                clear[i] = True
-                depth[i] = min(rf, float(scan.range_max))
-            elif not math.isfinite(rf) and rf > 0.0:
-                clear[i] = True
-                depth[i] = float(scan.range_max)
-        # Maximal free runs, including wrap-around for 360° lidar.
-        candidates: list[tuple[int, int]] = []
-        i = 0
-        while i < n:
-            if not clear[i]:
-                i += 1
-                continue
-            j = i
-            while j < n and clear[j]:
-                j += 1
-            candidates.append((i, j - i))
-            i = j
-        if clear[0] and clear[-1]:
-            left = 0
-            while left < n and clear[left]:
-                left += 1
-            right = 0
-            while right < n and clear[n - 1 - right]:
-                right += 1
-            if left + right < n:
-                candidates.append((n - right, left + right))
-        if not candidates:
-            return None
-        max_len = max(c[1] for c in candidates)
-        # Keep sectors within 80% of max width, then bias toward prefer yaw.
-        strong = [c for c in candidates if c[1] >= 0.8 * max_len]
-        scored: list[tuple[float, float, float, float]] = []
-        for start, length in strong:
-            mid_i = (start + length / 2.0) % n
-            # interpolate angle
-            idx0 = int(mid_i) % n
-            yaw = scan.angle_min + idx0 * scan.angle_increment
-            # clear depth = min in sector
-            depths: list[float] = []
-            for k in range(length):
-                idx = (start + k) % n
-                if clear[idx]:
-                    depths.append(depth[idx])
-            if not depths:
-                continue
-            clear_d = float(min(depths))
-            width = length * abs(scan.angle_increment)
-            bias = 0.0
-            if prefer_yaw_robot is not None:
-                bias = abs(wrap_pi(yaw - prefer_yaw_robot))
-            # Prefer wider, deeper, closer to goal bearing.
-            score = width + 0.15 * clear_d - 0.35 * bias
-            scored.append((score, yaw, clear_d, width))
-        if not scored:
-            return None
-        scored.sort(key=lambda t: t[0], reverse=True)
-        _, yaw, clear_d, width = scored[0]
-        return yaw, clear_d, width
-
     def _prefer_yaw_robot(self, orange: list[list[float]]) -> Optional[float]:
+        """Relative yaw (robot frame) to face remaining orange follow direction.
+
+        Nose-mounted lidar must look along the path before scan/replan/follow.
+        """
         if self._odom_xy is None or self._odom_yaw is None or len(orange) < 1:
             return None
-        if self._odom_xy is not None:
-            orange_now = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
+        orange_now = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
+        if len(orange_now) < 2:
+            if not orange_now:
+                return None
+            target = orange_now[-1]
         else:
-            orange_now = orange
-        if not orange_now:
-            return None
-        # Aim toward a point ~lookahead ahead on the orange path.
-        target = orange_now[min(len(orange_now) - 1, max(1, len(orange_now) // 4))]
+            # Point ~lookahead_m ahead along remaining orange path.
+            traveled = 0.0
+            target = orange_now[-1]
+            for i in range(1, len(orange_now)):
+                traveled += math.hypot(
+                    orange_now[i][0] - orange_now[i - 1][0],
+                    orange_now[i][1] - orange_now[i - 1][1],
+                )
+                target = orange_now[i]
+                if traveled >= max(0.5, self.lookahead_m * 0.5):
+                    break
         bearing = math.atan2(target[1] - self._odom_xy[1], target[0] - self._odom_xy[0])
         return wrap_pi(bearing - self._odom_yaw)
 
+    def _wait_scan_map_settle(self, settle_s: float = 3.0) -> None:
+        """Clear local costmap and dwell so nose-forward scans fuse into map."""
+        self._clear_local_only()
+        t0 = time.time()
+        last_stamp = None
+        updates = 0
+        while time.time() - t0 < settle_s:
+            scan = self._latest_scan()
+            if scan is not None:
+                stamp = (int(scan.header.stamp.sec), int(scan.header.stamp.nanosec))
+                if stamp != last_stamp:
+                    last_stamp = stamp
+                    updates += 1
+            time.sleep(0.1)
+        self.get_logger().info(
+            f"escape scan/map settle {settle_s:.1f}s scan_updates={updates}"
+        )
+
     def _do_escape(self, orange: list[list[float]]) -> bool:
-        """Tier-2 stuck escape: reverse body length → free sector → half-depth drive."""
+        """Tier-2 stuck escape: reverse → face follow dir → scan/map settle.
+
+        Replan + FollowPath resume happen in _recover_and_replan after this returns.
+        """
         self._publish_event("escape_attempt", reason="stuck")
         self._publish_state("escaping", "尝试脱困", event="escape_attempt")
         self.get_logger().warn("escape_attempt: 尝试脱困")
@@ -989,38 +943,26 @@ class Uc02Nav2Follow(Node):
             self.get_logger().warn("escape: reverse Backup failed — abort escape")
             return False
 
-        scan = self._latest_scan()
-        if scan is None:
-            self.get_logger().warn("escape: no /ugv/scan — skip sector move")
+        # 1) Nose toward follow direction (front lidar must face the path).
+        yaw_rel = self._prefer_yaw_robot(orange)
+        if yaw_rel is None:
+            self.get_logger().warn("escape: no follow bearing — cannot face path")
+            return False
+        self.get_logger().info(f"escape face follow yaw_rel={yaw_rel:.2f} rad")
+        if abs(yaw_rel) >= 0.08 and not self._do_spin(yaw_rel):
+            self.get_logger().warn("escape: spin to follow direction failed")
             return False
 
-        prefer = self._prefer_yaw_robot(orange)
-        sector = self._best_free_sector(scan, prefer)
-        if sector is None:
-            self.get_logger().warn("escape: no free sector in scan")
-            return False
-        yaw_rel, clear_d, width = sector
-        drive_m = 0.5 * clear_d
-        drive_m = max(0.35, min(1.2, drive_m))
-        # If sector is behind, still face it then drive forward into opening.
-        self.get_logger().info(
-            f"escape sector yaw={yaw_rel:.2f} width={width:.2f} clear={clear_d:.2f} "
-            f"drive={drive_m:.2f} prefer={prefer}"
-        )
-        if not self._do_spin(yaw_rel):
-            self.get_logger().warn("escape: spin to free sector failed")
-            return False
-        ok = self._do_drive_on_heading(drive_m)
+        # 2) Scan + map complete, then caller replans and 3) resumes FollowPath.
+        self._wait_scan_map_settle(3.0)
         self._publish_event(
             "escape_attempt",
-            phase="done",
+            phase="ready_to_replan",
             reverse_m=reverse_m,
-            sector_yaw=yaw_rel,
-            clear_m=clear_d,
-            drive_m=drive_m,
-            drive_ok=ok,
+            face_yaw=yaw_rel,
         )
-        return ok
+        self.get_logger().info("escape ready — replan then resume follow")
+        return True
 
     def _do_backup(self, dist_m: Optional[float] = None) -> bool:
         dist = float(self.backup_m if dist_m is None else dist_m)
@@ -1033,7 +975,7 @@ class Uc02Nav2Follow(Node):
         # Nav2 BackUp treats target.x as the distance to travel in −X (robot frame).
         goal.target = Point(x=abs(dist), y=0.0, z=0.0)
         goal.speed = 0.15
-        allow = max(8, int(math.ceil(abs(dist) / 0.12)) + 2)
+        allow = max(16, int(math.ceil(abs(dist) / 0.10)) + 4)
         goal.time_allowance = DurationMsg(sec=allow, nanosec=0)
         fut = self._backup_client.send_goal_async(goal)
         gh = self._wait_future(fut, 5.0)
@@ -1041,7 +983,7 @@ class Uc02Nav2Follow(Node):
             self.get_logger().warn("Backup rejected")
             return False
         res_fut = gh.get_result_async()
-        res = self._wait_future(res_fut, float(allow + 6))
+        res = self._wait_future(res_fut, float(allow + 8))
         if res is None:
             self.get_logger().warn(f"Backup timeout dist={dist} — cancel")
             try:
@@ -1056,27 +998,6 @@ class Uc02Nav2Follow(Node):
             return False
         self.get_logger().info(f"Backup done dist={dist}")
         return True
-
-    def _do_drive_on_heading(self, dist_m: float, speed: float = 0.2) -> bool:
-        if dist_m <= 0.05:
-            return False
-        if not self._drive_client.wait_for_server(timeout_sec=3.0):
-            self.get_logger().warn("drive_on_heading action not ready — skip")
-            return False
-        goal = DriveOnHeading.Goal()
-        goal.target = Point(x=abs(dist_m), y=0.0, z=0.0)
-        goal.speed = float(speed)
-        allow = max(8, int(math.ceil(abs(dist_m) / max(speed, 0.05))) + 3)
-        goal.time_allowance = DurationMsg(sec=allow, nanosec=0)
-        fut = self._drive_client.send_goal_async(goal)
-        gh = self._wait_future(fut, 5.0)
-        if gh is None or not gh.accepted:
-            self.get_logger().warn("DriveOnHeading rejected")
-            return False
-        res = self._wait_future(gh.get_result_async(), float(allow + 4))
-        status = int(getattr(res, "status", 0)) if res is not None else 0
-        self.get_logger().info(f"DriveOnHeading done dist={dist_m} status={status}")
-        return status == 4
 
     def _do_spin(self, yaw: float) -> bool:
         if abs(yaw) < 1e-3:
