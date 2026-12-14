@@ -231,7 +231,10 @@ behavior_server:
   ros__parameters:
     use_sim_time: true
     # Must match UGV TF (defaults are bare odom/base_link and break Backup/Spin).
+    # local_frame is what TimedBehavior uses for collision/TF checks — bare
+    # "odom" here is why Backup logged done but the robot never moved.
     global_frame: ugv/odom
+    local_frame: ugv/odom
     robot_base_frame: ugv/base_link
     transform_tolerance: 0.5
     local_costmap_topic: local_costmap/costmap_raw

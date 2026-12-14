@@ -985,7 +985,9 @@ class Uc02Nav2Follow(Node):
         self.get_logger().info(
             f"escape reverse={reverse_m:.2f} m (body={self.body_length_m:.2f} rear={rear:.2f})"
         )
-        self._do_backup(reverse_m)
+        if not self._do_backup(reverse_m):
+            self.get_logger().warn("escape: reverse Backup failed — abort escape")
+            return False
 
         scan = self._latest_scan()
         if scan is None:
@@ -1005,7 +1007,9 @@ class Uc02Nav2Follow(Node):
             f"escape sector yaw={yaw_rel:.2f} width={width:.2f} clear={clear_d:.2f} "
             f"drive={drive_m:.2f} prefer={prefer}"
         )
-        self._do_spin(yaw_rel)
+        if not self._do_spin(yaw_rel):
+            self.get_logger().warn("escape: spin to free sector failed")
+            return False
         ok = self._do_drive_on_heading(drive_m)
         self._publish_event(
             "escape_attempt",
@@ -1018,13 +1022,13 @@ class Uc02Nav2Follow(Node):
         )
         return ok
 
-    def _do_backup(self, dist_m: Optional[float] = None) -> None:
+    def _do_backup(self, dist_m: Optional[float] = None) -> bool:
         dist = float(self.backup_m if dist_m is None else dist_m)
         if dist <= 0.0:
-            return
+            return False
         if not self._backup_client.wait_for_server(timeout_sec=3.0):
             self.get_logger().warn("backup action not ready — skip")
-            return
+            return False
         goal = BackUp.Goal()
         # Nav2 BackUp treats target.x as the distance to travel in −X (robot frame).
         goal.target = Point(x=abs(dist), y=0.0, z=0.0)
@@ -1035,9 +1039,14 @@ class Uc02Nav2Follow(Node):
         gh = self._wait_future(fut, 5.0)
         if gh is None or not gh.accepted:
             self.get_logger().warn("Backup rejected")
-            return
-        self._wait_future(gh.get_result_async(), float(allow + 4))
+            return False
+        res = self._wait_future(gh.get_result_async(), float(allow + 4))
+        status = int(getattr(res, "status", 0)) if res is not None else 0
+        if status != 4:
+            self.get_logger().warn(f"Backup failed dist={dist} status={status}")
+            return False
         self.get_logger().info(f"Backup done dist={dist}")
+        return True
 
     def _do_drive_on_heading(self, dist_m: float, speed: float = 0.2) -> bool:
         if dist_m <= 0.05:
@@ -1060,12 +1069,12 @@ class Uc02Nav2Follow(Node):
         self.get_logger().info(f"DriveOnHeading done dist={dist_m} status={status}")
         return status == 4
 
-    def _do_spin(self, yaw: float) -> None:
+    def _do_spin(self, yaw: float) -> bool:
         if abs(yaw) < 1e-3:
-            return
+            return True
         if not self._spin_client.wait_for_server(timeout_sec=3.0):
             self.get_logger().warn("spin action not ready — skip")
-            return
+            return False
         goal = Spin.Goal()
         goal.target_yaw = float(yaw)
         goal.time_allowance = DurationMsg(sec=10, nanosec=0)
@@ -1073,9 +1082,14 @@ class Uc02Nav2Follow(Node):
         gh = self._wait_future(fut, 5.0)
         if gh is None or not gh.accepted:
             self.get_logger().warn("Spin rejected")
-            return
-        self._wait_future(gh.get_result_async(), 15.0)
+            return False
+        res = self._wait_future(gh.get_result_async(), 15.0)
+        status = int(getattr(res, "status", 0)) if res is not None else 0
+        if status != 4:
+            self.get_logger().warn(f"Spin failed yaw={yaw:.2f} status={status}")
+            return False
         self.get_logger().info(f"Spin done yaw={yaw:.2f}")
+        return True
 
     def _wait_future(self, fut, timeout_sec: float):
         t0 = time.time()
