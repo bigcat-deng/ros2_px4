@@ -1516,7 +1516,7 @@ class SitrepNode:
         if not isinstance(data, dict):
             return
         etype = str(data.get("type") or "")
-        if etype not in ("map_fused", "path_replanned"):
+        if etype not in ("map_fused", "path_replanned", "escape_attempt"):
             return
         event = {
             "type": etype,

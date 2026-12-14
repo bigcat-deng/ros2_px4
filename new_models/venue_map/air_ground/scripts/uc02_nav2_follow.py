@@ -1,0 +1,1213 @@
+#!/usr/bin/env python3
+"""A-side P4: on RELEASE_CMD, follow /uc09/ref_path via Nav2 FollowPath.
+
+Listens for:
+  - latched /uc09/ref_path (std_msgs/String JSON with points)
+  - /uc10/cmd RELEASE_CMD
+  - /uc10/state (if p3 already released before this node started)
+  - /ugv/map_fused for path-obstacle intersection checks
+
+Builds a densified nav_msgs/Path and sends FollowPath to controller_server.
+When fused obstacles intersect the remaining path, ComputePathToPose detour
+then re-FollowPath onto the orange suffix. On confirmed stuck: Tier-2 escape
+(reverse ~1 body length → max free LaserScan sector → drive half clear depth)
+then replan. Publishes path_replanned / escape_attempt on /uc02/state and
+/ugv/map_events (sitrep toast: 尝试脱困).
+
+Falls back to NavigateThroughPoses when --mode through_poses.
+Never published by C; only this A-side node may drive /ugv/cmd_vel via Nav2.
+Does not publish bare /map or /cmd_vel.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import threading
+import time
+from typing import Any, Optional
+
+import rclpy
+from builtin_interfaces.msg import Duration as DurationMsg
+from geometry_msgs.msg import Point, PoseStamped, Quaternion
+from nav2_msgs.action import (
+    BackUp,
+    ComputePathToPose,
+    DriveOnHeading,
+    FollowPath,
+    NavigateThroughPoses,
+    Spin,
+)
+from nav2_msgs.srv import ClearEntireCostmap
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+
+
+def yaw_to_quat(yaw: float) -> Quaternion:
+    return Quaternion(x=0.0, y=0.0, z=math.sin(yaw / 2.0), w=math.cos(yaw / 2.0))
+
+
+def quat_to_yaw(q: Quaternion) -> float:
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def wrap_pi(a: float) -> float:
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+
+def densify_points(points: list[list[float]], step_m: float) -> list[list[float]]:
+    if len(points) < 2:
+        return [list(p) for p in points]
+    out: list[list[float]] = [list(points[0])]
+    for a, b in zip(points, points[1:]):
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        dist = math.hypot(bx - ax, by - ay)
+        if dist < 1e-6:
+            continue
+        n = max(1, int(math.ceil(dist / max(step_m, 0.05))))
+        for i in range(1, n + 1):
+            t = i / n
+            out.append([ax + t * (bx - ax), ay + t * (by - ay)])
+    return out
+
+
+def prune_from_nearest(
+    points: list[list[float]], x: float, y: float, skip_behind_m: float = 0.3
+) -> list[list[float]]:
+    """Drop path prefix behind the robot so RPP does not hunt old waypoints."""
+    if len(points) < 2:
+        return points
+    best_i = 0
+    best_d = float("inf")
+    for i, p in enumerate(points):
+        d = math.hypot(float(p[0]) - x, float(p[1]) - y)
+        if d < best_d:
+            best_d = d
+            best_i = i
+    i = best_i
+    traveled = 0.0
+    while i + 1 < len(points) and traveled < skip_behind_m:
+        traveled += math.hypot(
+            float(points[i + 1][0]) - float(points[i][0]),
+            float(points[i + 1][1]) - float(points[i][1]),
+        )
+        i += 1
+    pruned = points[i:]
+    if len(pruned) < 2:
+        return points[-2:]
+    return pruned
+
+
+def points_to_path(
+    points: list[list[float]],
+    frame_id: str,
+    stamp,
+    step_m: float,
+) -> Path:
+    dense = densify_points(points, step_m)
+    path = Path()
+    path.header.frame_id = frame_id
+    path.header.stamp = stamp
+    for i, (x, y) in enumerate(dense):
+        if i + 1 < len(dense):
+            yaw = math.atan2(dense[i + 1][1] - y, dense[i + 1][0] - x)
+        elif i > 0:
+            yaw = math.atan2(y - dense[i - 1][1], x - dense[i - 1][0])
+        else:
+            yaw = -math.pi / 2.0
+        ps = PoseStamped()
+        ps.header.frame_id = frame_id
+        ps.header.stamp = stamp
+        ps.pose.position.x = float(x)
+        ps.pose.position.y = float(y)
+        ps.pose.position.z = 0.0
+        ps.pose.orientation = yaw_to_quat(yaw)
+        path.poses.append(ps)
+    return path
+
+
+def points_to_poses(
+    points: list[list[float]],
+    frame_id: str,
+    stamp,
+) -> list[PoseStamped]:
+    poses: list[PoseStamped] = []
+    for i, (x, y) in enumerate(points):
+        if i + 1 < len(points):
+            yaw = math.atan2(points[i + 1][1] - y, points[i + 1][0] - x)
+        elif i > 0:
+            yaw = math.atan2(y - points[i - 1][1], x - points[i - 1][0])
+        else:
+            yaw = -math.pi / 2.0
+        ps = PoseStamped()
+        ps.header.frame_id = frame_id
+        ps.header.stamp = stamp
+        ps.pose.position.x = float(x)
+        ps.pose.position.y = float(y)
+        ps.pose.orientation = yaw_to_quat(yaw)
+        poses.append(ps)
+    return poses
+
+
+def path_msg_to_points(path: Path) -> list[list[float]]:
+    return [[float(p.pose.position.x), float(p.pose.position.y)] for p in path.poses]
+
+
+class Uc02Nav2Follow(Node):
+    def __init__(
+        self,
+        mode: str,
+        step_m: float,
+        auto_if_released: bool,
+        lookahead_m: float,
+        check_hz: float,
+        stuck_min_dist_m: float,
+        stuck_period_s: float,
+        robot_radius_m: float,
+        backup_m: float,
+        spin_rad: float,
+        body_length_m: float,
+        escape_min_clear_m: float,
+        map_topic: str,
+        scan_topic: str,
+        events_topic: str,
+    ):
+        super().__init__("uc02_nav2_follow")
+        self.mode = mode
+        self.step_m = step_m
+        self.auto_if_released = auto_if_released
+        self.lookahead_m = float(lookahead_m)
+        self.check_period = 1.0 / max(check_hz, 0.2)
+        self.stuck_min_dist_m = float(stuck_min_dist_m)
+        self.stuck_period_s = float(stuck_period_s)
+        self.robot_radius_m = float(robot_radius_m)
+        self.backup_m = float(backup_m)
+        self.spin_rad = float(spin_rad)
+        self.body_length_m = float(body_length_m)
+        self.escape_min_clear_m = float(escape_min_clear_m)
+        self.map_topic = map_topic
+        self.scan_topic = scan_topic
+        self.events_topic = events_topic
+
+        self._cb = ReentrantCallbackGroup()
+        self._lock = threading.Lock()
+        self._ref: Optional[dict[str, Any]] = None
+        self._following = False
+        self._followed_keys: set[str] = set()
+        self._goal_handle = None
+        self._cancel_requested = False
+        self._pending_release: Optional[tuple[str, str]] = None
+        self._odom_xy: Optional[tuple[float, float]] = None
+        self._odom_yaw: Optional[float] = None
+        self._fused_map: Optional[OccupancyGrid] = None
+        self._scan: Optional[LaserScan] = None
+        # Do not treat "just started / still accelerating" as stuck.
+        self._stuck_grace_s = 6.0
+        # After a new FollowPath is accepted, skip path-blocked cancels briefly so
+        # Euclidean checks that still disagree with Nav2 cannot instant-loop.
+        self._block_cancel_grace_s = 3.0
+        self.create_timer(0.5, self._tick_pending, callback_group=self._cb)
+
+        latch_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        volatile_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+
+        self.create_subscription(
+            String, "/uc09/ref_path", self._on_ref_path, latch_qos, callback_group=self._cb
+        )
+        self.create_subscription(
+            String, "/uc10/cmd", self._on_cmd, volatile_qos, callback_group=self._cb
+        )
+        self.create_subscription(
+            String, "/uc10/state", self._on_state, volatile_qos, callback_group=self._cb
+        )
+        self.create_subscription(
+            Odometry, "/ugv/odom", self._on_odom, volatile_qos, callback_group=self._cb
+        )
+        self.create_subscription(
+            OccupancyGrid, map_topic, self._on_fused_map, latch_qos, callback_group=self._cb
+        )
+        scan_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(
+            LaserScan, scan_topic, self._on_scan, scan_qos, callback_group=self._cb
+        )
+        self.state_pub = self.create_publisher(String, "/uc02/state", volatile_qos)
+        self.path_pub = self.create_publisher(Path, "/uc02/follow_path", latch_qos)
+        self.event_pub = self.create_publisher(String, events_topic, volatile_qos)
+
+        self._follow_client = ActionClient(
+            self, FollowPath, "follow_path", callback_group=self._cb
+        )
+        self._through_client = ActionClient(
+            self, NavigateThroughPoses, "navigate_through_poses", callback_group=self._cb
+        )
+        self._compute_client = ActionClient(
+            self, ComputePathToPose, "compute_path_to_pose", callback_group=self._cb
+        )
+        self._backup_client = ActionClient(self, BackUp, "backup", callback_group=self._cb)
+        self._spin_client = ActionClient(self, Spin, "spin", callback_group=self._cb)
+        self._drive_client = ActionClient(
+            self, DriveOnHeading, "drive_on_heading", callback_group=self._cb
+        )
+        self._clear_local = self.create_client(
+            ClearEntireCostmap,
+            "/local_costmap/clear_entirely_local_costmap",
+            callback_group=self._cb,
+        )
+        self._clear_global = self.create_client(
+            ClearEntireCostmap,
+            "/global_costmap/clear_entirely_global_costmap",
+            callback_group=self._cb,
+        )
+
+        self._publish_state("idle", "waiting for RELEASE_CMD + /uc09/ref_path")
+        self.get_logger().info(
+            f"uc02_nav2_follow ready mode={self.mode} step_m={self.step_m} "
+            f"lookahead={self.lookahead_m} map={self.map_topic} scan={self.scan_topic} "
+            f"body_length={self.body_length_m} auto_if_released={self.auto_if_released}"
+        )
+
+    def _on_odom(self, msg: Odometry) -> None:
+        self._odom_xy = (float(msg.pose.pose.position.x), float(msg.pose.pose.position.y))
+        self._odom_yaw = quat_to_yaw(msg.pose.pose.orientation)
+
+    def _on_scan(self, msg: LaserScan) -> None:
+        with self._lock:
+            self._scan = msg
+
+    def _on_fused_map(self, msg: OccupancyGrid) -> None:
+        with self._lock:
+            self._fused_map = msg
+
+    def _publish_state(self, status: str, detail: str, **extra: Any) -> None:
+        payload = {
+            "cmd": "UC02_STATE",
+            "status": status,
+            "detail": detail,
+            "mode": self.mode,
+            "following": self._following,
+            **extra,
+        }
+        if self._ref:
+            payload["path_id"] = self._ref.get("path_id")
+            payload["n_points"] = self._ref.get("n_points") or len(self._ref.get("points") or [])
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False)
+        self.state_pub.publish(msg)
+
+    def _publish_event(self, event_type: str, **extra: Any) -> None:
+        payload = {"type": event_type, "t": time.time(), **extra}
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False)
+        self.event_pub.publish(msg)
+
+    def _on_ref_path(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError as exc:
+            self.get_logger().warn(f"bad ref_path JSON: {exc}")
+            return
+        points = data.get("points") or []
+        if len(points) < 2:
+            self.get_logger().warn("ref_path has <2 points — ignore")
+            return
+        path_id = str(data.get("path_id") or "")
+        with self._lock:
+            prev_id = str((self._ref or {}).get("path_id") or "")
+            self._ref = data
+        if path_id != prev_id:
+            self.get_logger().info(
+                f"latched ref_path path_id={path_id} n={len(points)} "
+                f"len_m={data.get('length_m')}"
+            )
+            self._publish_state("ref_ready", "reference path latched")
+
+    def _on_cmd(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        cmd = str(data.get("cmd") or "").upper()
+        if cmd != "RELEASE_CMD":
+            return
+        self.get_logger().info("RELEASE_CMD received — start follow")
+        self._try_start(trigger="RELEASE_CMD", mission_id=str(data.get("mission_id") or ""))
+
+    def _on_state(self, msg: String) -> None:
+        if not self.auto_if_released:
+            return
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        p3 = data.get("p3") or {}
+        if str(p3.get("status") or "").lower() != "released":
+            return
+        mission_id = str(p3.get("mission_id") or "")
+        key = mission_id or str((p3.get("ref_path") or {}).get("path_id") or "released")
+        with self._lock:
+            if key in self._followed_keys or self._following or self._pending_release:
+                return
+            self._followed_keys.add(key)
+            self._pending_release = ("STATE_RELEASED", mission_id)
+        self.get_logger().info(
+            f"/uc10/state shows p3 already released ({key}) — queue follow once"
+        )
+
+    def _try_start(self, trigger: str, mission_id: str = "") -> None:
+        with self._lock:
+            if self._following:
+                self.get_logger().warn("already following — ignore new trigger")
+                return
+            ref = dict(self._ref) if self._ref else None
+        if not ref:
+            self.get_logger().warn("RELEASE but no /uc09/ref_path yet — wait")
+            self._publish_state("waiting_path", "RELEASE seen; waiting for ref_path")
+            with self._lock:
+                self._pending_release = (trigger, mission_id)
+            return
+        path_id = str(ref.get("path_id") or "ref")
+        key = f"{mission_id}:{path_id}" if (mission_id and trigger == "RELEASE_CMD") else (
+            mission_id or path_id
+        )
+        with self._lock:
+            if trigger == "RELEASE_CMD" and key in self._followed_keys and not self._following:
+                self._followed_keys.discard(key)
+            if key in self._followed_keys and self._following:
+                self.get_logger().info(f"already following {key} — skip")
+                return
+            if self._following:
+                self.get_logger().warn("already following — ignore new trigger")
+                return
+            self._following = True
+            self._followed_keys.add(key)
+            self._pending_release = None
+            self._cancel_requested = False
+
+        threading.Thread(
+            target=self._run_follow,
+            args=(ref, trigger, key),
+            daemon=True,
+            name="uc02-follow",
+        ).start()
+
+    def _tick_pending(self) -> None:
+        with self._lock:
+            pending = self._pending_release
+            busy = self._following
+            has_ref = self._ref is not None
+        if pending and has_ref and not busy:
+            trigger, mission_id = pending
+            self._try_start(trigger=trigger, mission_id=mission_id)
+
+    # --- map / path collision helpers -------------------------------------------------
+
+    def _cell_occupied(self, grid: OccupancyGrid, x: float, y: float) -> bool:
+        """True if an occupied cell center is within robot_radius of (x, y).
+
+        Match Nav2 global robot_radius (0.25 m): Euclidean distance to cell
+        centers, not a ceil(r/res) index disk (that falsely blocked 0.30 m gaps).
+        """
+        info = grid.info
+        res = float(info.resolution)
+        if res <= 0.0:
+            return False
+        ox = float(info.origin.position.x)
+        oy = float(info.origin.position.y)
+        col = int(math.floor((x - ox) / res))
+        row = int(math.floor((y - oy) / res))
+        w = int(info.width)
+        h = int(info.height)
+        if col < 0 or row < 0 or col >= w or row >= h:
+            return False
+        r = float(self.robot_radius_m)
+        # Neighbor window only; final decision is Euclidean to cell center.
+        r_cells = max(1, int(math.ceil(r / res)) + 1)
+        r2 = r * r
+        for dc in range(-r_cells, r_cells + 1):
+            for dr in range(-r_cells, r_cells + 1):
+                cc = col + dc
+                rr = row + dr
+                if cc < 0 or rr < 0 or cc >= w or rr >= h:
+                    continue
+                v = int(grid.data[rr * w + cc])
+                if v < 50:
+                    continue
+                cx = ox + (cc + 0.5) * res
+                cy = oy + (rr + 0.5) * res
+                dx = x - cx
+                dy = y - cy
+                if dx * dx + dy * dy < r2:
+                    return True
+        return False
+
+    def _path_blocked(
+        self, points: list[list[float]], start_i: int = 0
+    ) -> Optional[int]:
+        """Return index of first blocked point ahead, or None."""
+        with self._lock:
+            grid = self._fused_map
+        if grid is None or not points:
+            return None
+        # Only check lookahead corridor ahead of robot (no +1 m pad).
+        if self._odom_xy is not None:
+            rx, ry = self._odom_xy
+            best_i = start_i
+            best_d = float("inf")
+            for i in range(start_i, len(points)):
+                d = math.hypot(float(points[i][0]) - rx, float(points[i][1]) - ry)
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            start_i = best_i
+        traveled = 0.0
+        for i in range(start_i, len(points)):
+            if i > start_i:
+                traveled += math.hypot(
+                    float(points[i][0]) - float(points[i - 1][0]),
+                    float(points[i][1]) - float(points[i - 1][1]),
+                )
+            if traveled > self.lookahead_m:
+                break
+            if self._cell_occupied(grid, float(points[i][0]), float(points[i][1])):
+                return i
+        return None
+
+    def _find_rejoin_index(self, orange: list[list[float]], from_i: int) -> int:
+        """First free orange point at least lookahead_m past from_i (or end)."""
+        with self._lock:
+            grid = self._fused_map
+        if not orange:
+            return 0
+        from_i = max(0, min(from_i, len(orange) - 1))
+        traveled = 0.0
+        for i in range(from_i, len(orange)):
+            if i > from_i:
+                traveled += math.hypot(
+                    float(orange[i][0]) - float(orange[i - 1][0]),
+                    float(orange[i][1]) - float(orange[i - 1][1]),
+                )
+            if traveled < self.lookahead_m:
+                continue
+            if grid is None or not self._cell_occupied(
+                grid, float(orange[i][0]), float(orange[i][1])
+            ):
+                return i
+        # Fall back to last point.
+        for i in range(len(orange) - 1, from_i - 1, -1):
+            if grid is None or not self._cell_occupied(
+                grid, float(orange[i][0]), float(orange[i][1])
+            ):
+                return i
+        return len(orange) - 1
+
+    # --- follow / recover -------------------------------------------------------------
+
+    def _run_follow(self, ref: dict[str, Any], trigger: str, key: str) -> None:
+        orange = [[float(p[0]), float(p[1])] for p in (ref.get("points") or [])]
+        frame_id = str(ref.get("frame_id") or "map")
+        t0 = time.time()
+        while self._odom_xy is None and time.time() - t0 < 5.0:
+            time.sleep(0.05)
+        raw_n = len(orange)
+        if self._odom_xy is not None:
+            orange = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
+
+        if self.mode == "through_poses":
+            stamp = self.get_clock().now().to_msg()
+            path = points_to_path(orange, frame_id, stamp, self.step_m)
+            self.path_pub.publish(path)
+            self._publish_state(
+                "following",
+                f"sending {self.mode}",
+                trigger=trigger,
+                dense_poses=len(path.poses),
+                key=key,
+                pruned_from=raw_n,
+                pruned_to=len(orange),
+            )
+            ok, detail = self._send_through_poses(orange, frame_id, stamp)
+            with self._lock:
+                self._following = False
+                if not ok and trigger == "RELEASE_CMD":
+                    self._followed_keys.discard(key)
+            self._publish_state(
+                "arrived" if ok else "failed", detail, trigger=trigger, key=key
+            )
+            return
+
+        exec_points = densify_points(orange, self.step_m)
+        replan_count = 0
+        max_replans = 8
+        ok = False
+        detail = ""
+
+        self._publish_state(
+            "following",
+            f"sending FollowPath",
+            trigger=trigger,
+            dense_poses=len(exec_points),
+            key=key,
+            pruned_from=raw_n,
+            pruned_to=len(orange),
+        )
+        self.get_logger().info(
+            f"follow start mode={self.mode} raw={raw_n} pruned={len(orange)} "
+            f"dense={len(exec_points)} path_id={ref.get('path_id')} trigger={trigger}"
+        )
+
+        soft_retries = 0
+        max_soft_retries = 2
+        try:
+            while replan_count <= max_replans:
+                if self._odom_xy is not None:
+                    exec_points = prune_from_nearest(
+                        exec_points, self._odom_xy[0], self._odom_xy[1]
+                    )
+                stamp = self.get_clock().now().to_msg()
+                path = points_to_path(exec_points, frame_id, stamp, self.step_m)
+                # points_to_path densifies again; use those poses as exec.
+                exec_points = path_msg_to_points(path)
+                if len(exec_points) < 2:
+                    detail = "exec path <2 poses after prune"
+                    ok = False
+                    break
+                self.path_pub.publish(path)
+
+                status, detail, reason = self._follow_with_monitor(path, exec_points)
+                if status == "succeeded":
+                    ok = True
+                    detail = "FollowPath succeeded"
+                    break
+
+                # Immediate abort (often "0 poses") at start: soft clear/retry
+                # WITHOUT Backup/Spin — that dance kept the robot on the pad and
+                # tripped sitrep STUCK while still at the start pose.
+                if reason == "follow_aborted" and soft_retries < max_soft_retries:
+                    soft_retries += 1
+                    self.get_logger().warn(
+                        f"FollowPath aborted ({detail}); soft retry "
+                        f"{soft_retries}/{max_soft_retries} (clear local only)"
+                    )
+                    self._clear_local_only()
+                    time.sleep(0.5)
+                    # Rebuild from orange (not the failed detour).
+                    if self._odom_xy is not None:
+                        exec_points = densify_points(
+                            prune_from_nearest(
+                                orange, self._odom_xy[0], self._odom_xy[1]
+                            ),
+                            self.step_m,
+                        )
+                    else:
+                        exec_points = densify_points(orange, self.step_m)
+                    continue
+
+                if reason in ("obstacle_on_path", "stuck", "follow_aborted"):
+                    replan_count += 1
+                    if replan_count > max_replans:
+                        detail = f"replan budget exhausted ({max_replans})"
+                        ok = False
+                        break
+                    recovered, exec_points, detail = self._recover_and_replan(
+                        orange, exec_points, frame_id, reason
+                    )
+                    if not recovered or exec_points is None or len(exec_points) < 2:
+                        ok = False
+                        break
+                    soft_retries = 0
+                    continue
+
+                ok = False
+                break
+        except Exception as exc:  # noqa: BLE001
+            detail = f"exception: {exc}"
+            self.get_logger().error(detail)
+            ok = False
+
+        with self._lock:
+            self._following = False
+            if not ok and trigger == "RELEASE_CMD":
+                self._followed_keys.discard(key)
+        status = "arrived" if ok else "failed"
+        self._publish_state(
+            status, detail, trigger=trigger, key=key, replan_count=replan_count
+        )
+        self.get_logger().info(f"follow done status={status} detail={detail}")
+
+    def _follow_with_monitor(
+        self, path: Path, exec_points: list[list[float]]
+    ) -> tuple[str, str, str]:
+        """Send FollowPath; watch for obstacle intersection or stuck.
+
+        Returns (status, detail, reason) where status is succeeded|failed|interrupted.
+        """
+        if not self._follow_client.wait_for_server(timeout_sec=30.0):
+            return "failed", "follow_path action server not ready", "follow_aborted"
+        goal = FollowPath.Goal()
+        goal.path = path
+        goal.controller_id = "FollowPath"
+        goal.goal_checker_id = "general_goal_checker"
+        send_future = self._follow_client.send_goal_async(goal)
+        goal_handle = self._wait_future(send_future, 30.0)
+        if goal_handle is None or not goal_handle.accepted:
+            return "failed", "FollowPath goal rejected", "follow_aborted"
+        self._goal_handle = goal_handle
+
+        result_future = goal_handle.get_result_async()
+        last_check = time.time()
+        follow_started = time.time()
+        last_move_check = time.time()
+        stuck_anchor = self._odom_xy
+
+        while not result_future.done():
+            now = time.time()
+            if now - last_check >= self.check_period:
+                last_check = now
+                # Cool-down: let MPPI run before self-cancel on path-blocked.
+                if (now - follow_started) >= self._block_cancel_grace_s:
+                    blocked_i = self._path_blocked(exec_points)
+                    if blocked_i is not None:
+                        self.get_logger().warn(
+                            f"path blocked at idx={blocked_i} — cancel FollowPath for replan"
+                        )
+                        goal_handle.cancel_goal_async()
+                        self._wait_future(result_future, 10.0)
+                        return (
+                            "interrupted",
+                            f"obstacle at path[{blocked_i}]",
+                            "obstacle_on_path",
+                        )
+
+            # Grace: MPPI needs a few seconds to start moving from the pad.
+            if (now - follow_started) >= self._stuck_grace_s and (
+                now - last_move_check
+            ) >= self.stuck_period_s:
+                last_move_check = now
+                xy = self._odom_xy
+                if xy is not None and stuck_anchor is not None:
+                    dist = math.hypot(xy[0] - stuck_anchor[0], xy[1] - stuck_anchor[1])
+                    if dist < self.stuck_min_dist_m:
+                        self.get_logger().warn(
+                            f"stuck: moved {dist:.3f} m in {self.stuck_period_s:.1f}s"
+                        )
+                        goal_handle.cancel_goal_async()
+                        self._wait_future(result_future, 10.0)
+                        return "interrupted", f"stuck dist={dist:.3f}", "stuck"
+                    stuck_anchor = xy
+                elif xy is not None:
+                    stuck_anchor = xy
+            time.sleep(0.05)
+
+        result = result_future.result()
+        status = int(getattr(result, "status", 0))
+        if status == 4:
+            return "succeeded", "FollowPath succeeded", ""
+        return "failed", f"FollowPath finished status={status}", "follow_aborted"
+
+    def _recover_and_replan(
+        self,
+        orange: list[list[float]],
+        exec_points: list[list[float]],
+        frame_id: str,
+        reason: str,
+    ) -> tuple[bool, Optional[list[list[float]]], str]:
+        self._publish_state("recovering", f"replan ({reason})")
+        # Stuck → Tier-2 escape (body reverse + max free sector), then replan.
+        # obstacle_on_path → replan only (no reverse-in-place).
+        if reason == "stuck":
+            escaped = self._do_escape(orange)
+            if not escaped:
+                self.get_logger().warn("escape failed — fall back to short Backup/Spin")
+                self._do_backup(self.backup_m)
+                self._do_spin(-self.spin_rad)
+
+        if self._odom_xy is not None:
+            orange_now = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
+        else:
+            orange_now = list(orange)
+        blocked_i = self._path_blocked(orange_now) or 0
+        rejoin_i = self._find_rejoin_index(orange_now, blocked_i)
+        goal_xy = orange_now[rejoin_i]
+        stamp = self.get_clock().now().to_msg()
+        detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
+        if detour is None:
+            # Last resort: clear local only and try a lateral nudge goal.
+            self.get_logger().warn(f"ComputePathToPose failed ({err}); clear local and retry")
+            self._clear_local_only()
+            time.sleep(0.2)
+            detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
+        if detour is None:
+            return False, None, f"replan failed: {err}"
+
+        detour_pts = path_msg_to_points(detour)
+        # Reject detours that are already blocked in the first meter (same
+        # Euclidean rule as monitor) so we do not publish a self-cancel path.
+        early_block = self._path_blocked(detour_pts)
+        if early_block is not None:
+            traveled = 0.0
+            for i in range(1, early_block + 1):
+                traveled += math.hypot(
+                    detour_pts[i][0] - detour_pts[i - 1][0],
+                    detour_pts[i][1] - detour_pts[i - 1][1],
+                )
+            if traveled < 1.0:
+                return False, None, f"detour blocked early at idx={early_block}"
+        suffix = orange_now[rejoin_i:]
+        # Avoid duplicating the rejoin point.
+        if detour_pts and suffix:
+            if math.hypot(
+                detour_pts[-1][0] - suffix[0][0], detour_pts[-1][1] - suffix[0][1]
+            ) < 0.15:
+                suffix = suffix[1:]
+        new_exec = detour_pts + suffix
+        if len(new_exec) < 2:
+            return False, None, "replan produced <2 points"
+
+        stamp = self.get_clock().now().to_msg()
+        path = points_to_path(new_exec, frame_id, stamp, self.step_m)
+        self.path_pub.publish(path)
+        self._publish_event(
+            "path_replanned",
+            reason=reason,
+            lookahead_m=self.lookahead_m,
+            rejoin_i=rejoin_i,
+            n_detour=len(detour_pts),
+            n_total=len(path.poses),
+        )
+        self._publish_state(
+            "following",
+            "path_replanned",
+            event="path_replanned",
+            reason=reason,
+            lookahead_m=self.lookahead_m,
+            dense_poses=len(path.poses),
+        )
+        self.get_logger().info(
+            f"path_replanned reason={reason} detour={len(detour_pts)} "
+            f"suffix={len(suffix)} total={len(path.poses)}"
+        )
+        return True, path_msg_to_points(path), "path_replanned"
+
+    def _compute_path_to(
+        self, goal_xy: list[float], frame_id: str, stamp
+    ) -> tuple[Optional[Path], str]:
+        if not self._compute_client.wait_for_server(timeout_sec=5.0):
+            return None, "compute_path_to_pose server not ready"
+        goal = ComputePathToPose.Goal()
+        goal.planner_id = "GridBased"
+        goal.use_start = False
+        ps = PoseStamped()
+        ps.header.frame_id = frame_id
+        ps.header.stamp = stamp
+        ps.pose.position.x = float(goal_xy[0])
+        ps.pose.position.y = float(goal_xy[1])
+        ps.pose.orientation = yaw_to_quat(0.0)
+        goal.goal = ps
+        fut = self._compute_client.send_goal_async(goal)
+        gh = self._wait_future(fut, 10.0)
+        if gh is None or not gh.accepted:
+            return None, "ComputePathToPose rejected"
+        res_fut = gh.get_result_async()
+        res = self._wait_future(res_fut, 30.0)
+        if res is None:
+            return None, "ComputePathToPose timeout"
+        status = int(getattr(res, "status", 0))
+        result = getattr(res, "result", None)
+        if status != 4 or result is None:
+            err = getattr(result, "error_msg", "") if result else ""
+            return None, f"ComputePathToPose status={status} {err}"
+        path = result.path
+        if path is None or len(path.poses) < 2:
+            return None, "ComputePathToPose empty path"
+        return path, "ok"
+
+    def _latest_scan(self) -> Optional[LaserScan]:
+        with self._lock:
+            return self._scan
+
+    def _scan_clear_depth(self, scan: LaserScan, angle: float, half_width: float) -> float:
+        """Min finite range among rays within half_width of angle (rad)."""
+        depths: list[float] = []
+        for i, r in enumerate(scan.ranges):
+            a = scan.angle_min + i * scan.angle_increment
+            if abs(wrap_pi(a - angle)) > half_width:
+                continue
+            if r is None:
+                continue
+            rf = float(r)
+            if math.isfinite(rf) and rf >= scan.range_min:
+                depths.append(min(rf, float(scan.range_max)))
+            elif rf == float("inf"):
+                depths.append(float(scan.range_max))
+        if not depths:
+            return 0.0
+        return float(min(depths))
+
+    def _rear_clearance_m(self, scan: Optional[LaserScan]) -> float:
+        if scan is None:
+            return self.body_length_m
+        # Behind the robot: |yaw| > ~2.4 rad (~138 deg).
+        return max(0.0, self._scan_clear_depth(scan, math.pi, 0.7) - 0.15)
+
+    def _best_free_sector(
+        self,
+        scan: LaserScan,
+        prefer_yaw_robot: Optional[float],
+    ) -> Optional[tuple[float, float, float]]:
+        """Largest free angular sector.
+
+        Returns (bisector_yaw_robot, clear_depth_m, sector_width_rad) or None.
+        Clear ray: finite range >= escape_min_clear_m (or +inf).
+        """
+        n = len(scan.ranges)
+        if n < 8:
+            return None
+        clear = [False] * n
+        depth = [0.0] * n
+        thr = max(float(self.escape_min_clear_m), float(scan.range_min))
+        for i, r in enumerate(scan.ranges):
+            if r is None:
+                continue
+            rf = float(r)
+            if math.isfinite(rf) and rf >= thr:
+                clear[i] = True
+                depth[i] = min(rf, float(scan.range_max))
+            elif not math.isfinite(rf) and rf > 0.0:
+                clear[i] = True
+                depth[i] = float(scan.range_max)
+        # Maximal free runs, including wrap-around for 360° lidar.
+        candidates: list[tuple[int, int]] = []
+        i = 0
+        while i < n:
+            if not clear[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and clear[j]:
+                j += 1
+            candidates.append((i, j - i))
+            i = j
+        if clear[0] and clear[-1]:
+            left = 0
+            while left < n and clear[left]:
+                left += 1
+            right = 0
+            while right < n and clear[n - 1 - right]:
+                right += 1
+            if left + right < n:
+                candidates.append((n - right, left + right))
+        if not candidates:
+            return None
+        max_len = max(c[1] for c in candidates)
+        # Keep sectors within 80% of max width, then bias toward prefer yaw.
+        strong = [c for c in candidates if c[1] >= 0.8 * max_len]
+        scored: list[tuple[float, float, float, float]] = []
+        for start, length in strong:
+            mid_i = (start + length / 2.0) % n
+            # interpolate angle
+            idx0 = int(mid_i) % n
+            yaw = scan.angle_min + idx0 * scan.angle_increment
+            # clear depth = min in sector
+            depths: list[float] = []
+            for k in range(length):
+                idx = (start + k) % n
+                if clear[idx]:
+                    depths.append(depth[idx])
+            if not depths:
+                continue
+            clear_d = float(min(depths))
+            width = length * abs(scan.angle_increment)
+            bias = 0.0
+            if prefer_yaw_robot is not None:
+                bias = abs(wrap_pi(yaw - prefer_yaw_robot))
+            # Prefer wider, deeper, closer to goal bearing.
+            score = width + 0.15 * clear_d - 0.35 * bias
+            scored.append((score, yaw, clear_d, width))
+        if not scored:
+            return None
+        scored.sort(key=lambda t: t[0], reverse=True)
+        _, yaw, clear_d, width = scored[0]
+        return yaw, clear_d, width
+
+    def _prefer_yaw_robot(self, orange: list[list[float]]) -> Optional[float]:
+        if self._odom_xy is None or self._odom_yaw is None or len(orange) < 1:
+            return None
+        if self._odom_xy is not None:
+            orange_now = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
+        else:
+            orange_now = orange
+        if not orange_now:
+            return None
+        # Aim toward a point ~lookahead ahead on the orange path.
+        target = orange_now[min(len(orange_now) - 1, max(1, len(orange_now) // 4))]
+        bearing = math.atan2(target[1] - self._odom_xy[1], target[0] - self._odom_xy[0])
+        return wrap_pi(bearing - self._odom_yaw)
+
+    def _do_escape(self, orange: list[list[float]]) -> bool:
+        """Tier-2 stuck escape: reverse body length → free sector → half-depth drive."""
+        self._publish_event("escape_attempt", reason="stuck")
+        self._publish_state("escaping", "尝试脱困", event="escape_attempt")
+        self.get_logger().warn("escape_attempt: 尝试脱困")
+
+        scan = self._latest_scan()
+        rear = self._rear_clearance_m(scan)
+        reverse_m = min(self.body_length_m, rear) if rear > 0.05 else min(0.4, self.body_length_m)
+        reverse_m = max(0.25, reverse_m)
+        self.get_logger().info(
+            f"escape reverse={reverse_m:.2f} m (body={self.body_length_m:.2f} rear={rear:.2f})"
+        )
+        self._do_backup(reverse_m)
+
+        scan = self._latest_scan()
+        if scan is None:
+            self.get_logger().warn("escape: no /ugv/scan — skip sector move")
+            return False
+
+        prefer = self._prefer_yaw_robot(orange)
+        sector = self._best_free_sector(scan, prefer)
+        if sector is None:
+            self.get_logger().warn("escape: no free sector in scan")
+            return False
+        yaw_rel, clear_d, width = sector
+        drive_m = 0.5 * clear_d
+        drive_m = max(0.35, min(1.2, drive_m))
+        # If sector is behind, still face it then drive forward into opening.
+        self.get_logger().info(
+            f"escape sector yaw={yaw_rel:.2f} width={width:.2f} clear={clear_d:.2f} "
+            f"drive={drive_m:.2f} prefer={prefer}"
+        )
+        self._do_spin(yaw_rel)
+        ok = self._do_drive_on_heading(drive_m)
+        self._publish_event(
+            "escape_attempt",
+            phase="done",
+            reverse_m=reverse_m,
+            sector_yaw=yaw_rel,
+            clear_m=clear_d,
+            drive_m=drive_m,
+            drive_ok=ok,
+        )
+        return ok
+
+    def _do_backup(self, dist_m: Optional[float] = None) -> None:
+        dist = float(self.backup_m if dist_m is None else dist_m)
+        if dist <= 0.0:
+            return
+        if not self._backup_client.wait_for_server(timeout_sec=3.0):
+            self.get_logger().warn("backup action not ready — skip")
+            return
+        goal = BackUp.Goal()
+        # Nav2 BackUp treats target.x as the distance to travel in −X (robot frame).
+        goal.target = Point(x=abs(dist), y=0.0, z=0.0)
+        goal.speed = 0.15
+        allow = max(8, int(math.ceil(abs(dist) / 0.12)) + 2)
+        goal.time_allowance = DurationMsg(sec=allow, nanosec=0)
+        fut = self._backup_client.send_goal_async(goal)
+        gh = self._wait_future(fut, 5.0)
+        if gh is None or not gh.accepted:
+            self.get_logger().warn("Backup rejected")
+            return
+        self._wait_future(gh.get_result_async(), float(allow + 4))
+        self.get_logger().info(f"Backup done dist={dist}")
+
+    def _do_drive_on_heading(self, dist_m: float, speed: float = 0.2) -> bool:
+        if dist_m <= 0.05:
+            return False
+        if not self._drive_client.wait_for_server(timeout_sec=3.0):
+            self.get_logger().warn("drive_on_heading action not ready — skip")
+            return False
+        goal = DriveOnHeading.Goal()
+        goal.target = Point(x=abs(dist_m), y=0.0, z=0.0)
+        goal.speed = float(speed)
+        allow = max(8, int(math.ceil(abs(dist_m) / max(speed, 0.05))) + 3)
+        goal.time_allowance = DurationMsg(sec=allow, nanosec=0)
+        fut = self._drive_client.send_goal_async(goal)
+        gh = self._wait_future(fut, 5.0)
+        if gh is None or not gh.accepted:
+            self.get_logger().warn("DriveOnHeading rejected")
+            return False
+        res = self._wait_future(gh.get_result_async(), float(allow + 4))
+        status = int(getattr(res, "status", 0)) if res is not None else 0
+        self.get_logger().info(f"DriveOnHeading done dist={dist_m} status={status}")
+        return status == 4
+
+    def _do_spin(self, yaw: float) -> None:
+        if abs(yaw) < 1e-3:
+            return
+        if not self._spin_client.wait_for_server(timeout_sec=3.0):
+            self.get_logger().warn("spin action not ready — skip")
+            return
+        goal = Spin.Goal()
+        goal.target_yaw = float(yaw)
+        goal.time_allowance = DurationMsg(sec=10, nanosec=0)
+        fut = self._spin_client.send_goal_async(goal)
+        gh = self._wait_future(fut, 5.0)
+        if gh is None or not gh.accepted:
+            self.get_logger().warn("Spin rejected")
+            return
+        self._wait_future(gh.get_result_async(), 15.0)
+        self.get_logger().info(f"Spin done yaw={yaw:.2f}")
+
+    def _wait_future(self, fut, timeout_sec: float):
+        t0 = time.time()
+        while not fut.done():
+            if time.time() - t0 > timeout_sec:
+                return None
+            time.sleep(0.05)
+        return fut.result()
+
+    def _clear_local_only(self) -> None:
+        if not self._clear_local.wait_for_service(timeout_sec=2.0):
+            return
+        fut = self._clear_local.call_async(ClearEntireCostmap.Request())
+        self._wait_future(fut, 5.0)
+
+    def _clear_costmaps(self) -> None:
+        """Drop stale lethal cells so FollowPath can resume after a block."""
+        for name, client in (
+            ("local", self._clear_local),
+            ("global", self._clear_global),
+        ):
+            if not client.wait_for_service(timeout_sec=2.0):
+                self.get_logger().warn(f"clear {name} costmap service not ready")
+                continue
+            fut = client.call_async(ClearEntireCostmap.Request())
+            res = self._wait_future(fut, 5.0)
+            if res is None:
+                self.get_logger().warn(f"clear {name} costmap timed out")
+            else:
+                self.get_logger().info(f"cleared {name} costmap")
+
+    def _send_through_poses(
+        self, points: list[list[float]], frame_id: str, stamp
+    ) -> tuple[bool, str]:
+        if not self._through_client.wait_for_server(timeout_sec=30.0):
+            return False, "navigate_through_poses action server not ready"
+        goal = NavigateThroughPoses.Goal()
+        goal.poses = points_to_poses(points, frame_id, stamp)
+        send_future = self._through_client.send_goal_async(goal)
+        goal_handle = self._wait_future(send_future, 30.0)
+        if goal_handle is None or not goal_handle.accepted:
+            return False, "NavigateThroughPoses goal rejected"
+        self._goal_handle = goal_handle
+        result_future = goal_handle.get_result_async()
+        result = self._wait_future(result_future, 600.0)
+        if result is None:
+            goal_handle.cancel_goal_async()
+            return False, "NavigateThroughPoses timeout 600s"
+        status = int(getattr(result, "status", 0))
+        if status == 4:
+            return True, "NavigateThroughPoses succeeded"
+        return False, f"NavigateThroughPoses finished status={status}"
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--mode",
+        choices=("follow_path", "through_poses"),
+        default="follow_path",
+        help="Nav2 action to use (default: follow_path on densified ref)",
+    )
+    parser.add_argument(
+        "--step-m",
+        type=float,
+        default=0.25,
+        help="Densify spacing for FollowPath (meters)",
+    )
+    parser.add_argument(
+        "--no-auto-if-released",
+        action="store_true",
+        help="Do not auto-start when /uc10/state already shows released",
+    )
+    parser.add_argument("--lookahead-m", type=float, default=4.0)
+    parser.add_argument("--check-hz", type=float, default=2.0)
+    parser.add_argument("--stuck-min-dist-m", type=float, default=0.05)
+    parser.add_argument("--stuck-period-s", type=float, default=2.0)
+    parser.add_argument(
+        "--robot-radius-m",
+        type=float,
+        default=0.25,
+        help="Must match Nav2 global robot_radius (Euclidean block check)",
+    )
+    parser.add_argument("--backup-m", type=float, default=0.35)
+    parser.add_argument("--spin-rad", type=float, default=0.7)
+    parser.add_argument(
+        "--body-length-m",
+        type=float,
+        default=1.0,
+        help="Chassis length for Tier-2 stuck escape reverse (meters)",
+    )
+    parser.add_argument(
+        "--escape-min-clear-m",
+        type=float,
+        default=0.7,
+        help="Min LaserScan range to count a ray as free for escape sector",
+    )
+    parser.add_argument("--map-topic", default="/ugv/map_fused")
+    parser.add_argument("--scan-topic", default="/ugv/scan")
+    parser.add_argument("--events-topic", default="/ugv/map_events")
+    args = parser.parse_args(argv)
+
+    rclpy.init(args=None)
+    node = Uc02Nav2Follow(
+        mode=args.mode,
+        step_m=args.step_m,
+        auto_if_released=not args.no_auto_if_released,
+        lookahead_m=args.lookahead_m,
+        check_hz=args.check_hz,
+        stuck_min_dist_m=args.stuck_min_dist_m,
+        stuck_period_s=args.stuck_period_s,
+        robot_radius_m=args.robot_radius_m,
+        backup_m=args.backup_m,
+        spin_rad=args.spin_rad,
+        body_length_m=args.body_length_m,
+        escape_min_clear_m=args.escape_min_clear_m,
+        map_topic=args.map_topic,
+        scan_topic=args.scan_topic,
+        events_topic=args.events_topic,
+    )
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
