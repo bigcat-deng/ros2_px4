@@ -11,7 +11,7 @@ Builds a densified nav_msgs/Path and sends FollowPath to controller_server.
 When fused obstacles intersect the remaining path, ComputePathToPose detour
 then re-FollowPath onto the orange suffix. On confirmed stuck: Tier-2 escape
 (reverse ~1 body length → spin nose toward follow direction for front lidar →
-settle scan/map fuse → replan → resume FollowPath). Publishes path_replanned /
+settle scan/map fuse → escalating clearance replan with keep-out → resume FollowPath). Publishes path_replanned /
 escape_attempt on /uc02/state and /ugv/map_events (sitrep toast: 尝试脱困).
 
 Falls back to NavigateThroughPoses when --mode through_poses.
@@ -44,6 +44,8 @@ from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
@@ -214,6 +216,12 @@ class Uc02Nav2Follow(Node):
         self._odom_yaw: Optional[float] = None
         self._fused_map: Optional[OccupancyGrid] = None
         self._scan: Optional[LaserScan] = None
+        # Escalating clearance after stuck: keep-out disks + temporary inflation.
+        self._keepouts: list[tuple[float, float, float]] = []
+        self._clearance_level = 0
+        self._base_global_inflation = 0.28
+        self._base_local_inflation = 0.35
+        self._base_nav_robot_radius = 0.25
         # Do not treat "just started / still accelerating" as stuck.
         self._stuck_grace_s = 6.0
         # After a new FollowPath is accepted, skip path-blocked cancels briefly so
@@ -281,6 +289,16 @@ class Uc02Nav2Follow(Node):
         self._clear_global = self.create_client(
             ClearEntireCostmap,
             "/global_costmap/clear_entirely_global_costmap",
+            callback_group=self._cb,
+        )
+        self._set_global_params = self.create_client(
+            SetParameters,
+            "/global_costmap/global_costmap/set_parameters",
+            callback_group=self._cb,
+        )
+        self._set_local_params = self.create_client(
+            SetParameters,
+            "/local_costmap/local_costmap/set_parameters",
             callback_group=self._cb,
         )
 
@@ -426,11 +444,13 @@ class Uc02Nav2Follow(Node):
 
     # --- map / path collision helpers -------------------------------------------------
 
-    def _cell_occupied(self, grid: OccupancyGrid, x: float, y: float) -> bool:
-        """True if an occupied cell center is within robot_radius of (x, y).
+    def _cell_occupied(
+        self, grid: OccupancyGrid, x: float, y: float, radius_m: Optional[float] = None
+    ) -> bool:
+        """True if an occupied cell center is within radius of (x, y).
 
-        Match Nav2 global robot_radius (0.25 m): Euclidean distance to cell
-        centers, not a ceil(r/res) index disk (that falsely blocked 0.30 m gaps).
+        Match Nav2 global robot_radius (0.25 m) by default: Euclidean distance
+        to cell centers, not a ceil(r/res) index disk.
         """
         info = grid.info
         res = float(info.resolution)
@@ -444,7 +464,7 @@ class Uc02Nav2Follow(Node):
         h = int(info.height)
         if col < 0 or row < 0 or col >= w or row >= h:
             return False
-        r = float(self.robot_radius_m)
+        r = float(self.robot_radius_m if radius_m is None else radius_m)
         # Neighbor window only; final decision is Euclidean to cell center.
         r_cells = max(1, int(math.ceil(r / res)) + 1)
         r2 = r * r
@@ -465,6 +485,117 @@ class Uc02Nav2Follow(Node):
                     return True
         return False
 
+    def _check_radius_m(self) -> float:
+        return float(self.robot_radius_m) * self._clearance_scale()
+
+    def _clearance_scale(self) -> float:
+        """1.0 baseline; 1.5 after first stuck; 2.0 thereafter."""
+        if self._clearance_level <= 0:
+            return 1.0
+        if self._clearance_level == 1:
+            return 1.5
+        return 2.0
+
+    def _add_keepout(self, xy: tuple[float, float]) -> None:
+        scale = max(1.5, self._clearance_scale())
+        r = float(self.robot_radius_m) * scale
+        # Merge if overlapping an existing disk strongly.
+        for i, (kx, ky, kr) in enumerate(self._keepouts):
+            if math.hypot(xy[0] - kx, xy[1] - ky) < max(kr, r) * 0.5:
+                self._keepouts[i] = (kx, ky, max(kr, r))
+                self.get_logger().info(
+                    f"keepout merge ({kx:.2f},{ky:.2f}) r={max(kr, r):.2f} level={self._clearance_level}"
+                )
+                return
+        self._keepouts.append((float(xy[0]), float(xy[1]), r))
+        self.get_logger().info(
+            f"keepout add ({xy[0]:.2f},{xy[1]:.2f}) r={r:.2f} level={self._clearance_level}"
+        )
+
+    def _point_in_keepout(self, x: float, y: float) -> bool:
+        for kx, ky, kr in self._keepouts:
+            if math.hypot(x - kx, y - ky) < kr:
+                return True
+        return False
+
+    def _path_hits_keepout(
+        self, points: list[list[float]], start_i: int = 0
+    ) -> Optional[int]:
+        for i in range(start_i, len(points)):
+            if self._point_in_keepout(float(points[i][0]), float(points[i][1])):
+                return i
+        return None
+
+    def _double_param(self, name: str, value: float) -> Parameter:
+        return Parameter(
+            name=name,
+            value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(value)),
+        )
+
+    def _set_costmap_params(self, client, params: list[Parameter], label: str) -> bool:
+        if not client.wait_for_service(timeout_sec=2.0):
+            self.get_logger().warn(f"set_parameters ({label}) not ready")
+            return False
+        req = SetParameters.Request()
+        req.parameters = params
+        fut = client.call_async(req)
+        res = self._wait_future(fut, 5.0)
+        if res is None:
+            self.get_logger().warn(f"set_parameters ({label}) timeout")
+            return False
+        return True
+
+    def _apply_clearance_params(self, scale: float) -> None:
+        g_inf = self._base_global_inflation * scale
+        l_inf = self._base_local_inflation * scale
+        rr = self._base_nav_robot_radius * scale
+        self.get_logger().info(
+            f"clearance apply scale={scale:.2f} global_inf={g_inf:.2f} "
+            f"local_inf={l_inf:.2f} robot_r={rr:.2f}"
+        )
+        self._set_costmap_params(
+            self._set_global_params,
+            [
+                self._double_param("inflation_layer.inflation_radius", g_inf),
+                self._double_param("robot_radius", rr),
+            ],
+            "global",
+        )
+        self._set_costmap_params(
+            self._set_local_params,
+            [
+                self._double_param("inflation_layer.inflation_radius", l_inf),
+                self._double_param("robot_radius", rr),
+            ],
+            "local",
+        )
+        self._clear_costmaps()
+        time.sleep(0.3)
+
+    def _restore_clearance_params(self) -> None:
+        self.get_logger().info("clearance restore baseline inflation/radius")
+        self._set_costmap_params(
+            self._set_global_params,
+            [
+                self._double_param(
+                    "inflation_layer.inflation_radius", self._base_global_inflation
+                ),
+                self._double_param("robot_radius", self._base_nav_robot_radius),
+            ],
+            "global",
+        )
+        self._set_costmap_params(
+            self._set_local_params,
+            [
+                self._double_param(
+                    "inflation_layer.inflation_radius", self._base_local_inflation
+                ),
+                self._double_param("robot_radius", self._base_nav_robot_radius),
+            ],
+            "local",
+        )
+        self._clear_costmaps()
+
     def _path_blocked(
         self, points: list[list[float]], start_i: int = 0
     ) -> Optional[int]:
@@ -473,6 +604,7 @@ class Uc02Nav2Follow(Node):
             grid = self._fused_map
         if grid is None or not points:
             return None
+        radius = self._check_radius_m()
         # Only check lookahead corridor ahead of robot (no +1 m pad).
         if self._odom_xy is not None:
             rx, ry = self._odom_xy
@@ -493,16 +625,23 @@ class Uc02Nav2Follow(Node):
                 )
             if traveled > self.lookahead_m:
                 break
-            if self._cell_occupied(grid, float(points[i][0]), float(points[i][1])):
+            px, py = float(points[i][0]), float(points[i][1])
+            if self._point_in_keepout(px, py):
+                return i
+            if self._cell_occupied(grid, px, py, radius_m=radius):
                 return i
         return None
 
-    def _find_rejoin_index(self, orange: list[list[float]], from_i: int) -> int:
-        """First free orange point at least lookahead_m past from_i (or end)."""
+    def _find_rejoin_index(
+        self, orange: list[list[float]], from_i: int, min_skip_m: Optional[float] = None
+    ) -> int:
+        """First free orange point at least min_skip_m past from_i (or end)."""
         with self._lock:
             grid = self._fused_map
         if not orange:
             return 0
+        skip = float(self.lookahead_m if min_skip_m is None else min_skip_m)
+        radius = self._check_radius_m()
         from_i = max(0, min(from_i, len(orange) - 1))
         traveled = 0.0
         for i in range(from_i, len(orange)):
@@ -511,23 +650,27 @@ class Uc02Nav2Follow(Node):
                     float(orange[i][0]) - float(orange[i - 1][0]),
                     float(orange[i][1]) - float(orange[i - 1][1]),
                 )
-            if traveled < self.lookahead_m:
+            if traveled < skip:
                 continue
-            if grid is None or not self._cell_occupied(
-                grid, float(orange[i][0]), float(orange[i][1])
-            ):
+            px, py = float(orange[i][0]), float(orange[i][1])
+            if self._point_in_keepout(px, py):
+                continue
+            if grid is None or not self._cell_occupied(grid, px, py, radius_m=radius):
                 return i
-        # Fall back to last point.
+        # Fall back to last free point past skip if possible.
         for i in range(len(orange) - 1, from_i - 1, -1):
-            if grid is None or not self._cell_occupied(
-                grid, float(orange[i][0]), float(orange[i][1])
-            ):
+            px, py = float(orange[i][0]), float(orange[i][1])
+            if self._point_in_keepout(px, py):
+                continue
+            if grid is None or not self._cell_occupied(grid, px, py, radius_m=radius):
                 return i
         return len(orange) - 1
 
     # --- follow / recover -------------------------------------------------------------
 
     def _run_follow(self, ref: dict[str, Any], trigger: str, key: str) -> None:
+        self._keepouts = []
+        self._clearance_level = 0
         orange = [[float(p[0]), float(p[1])] for p in (ref.get("points") or [])]
         frame_id = str(ref.get("frame_id") or "map")
         t0 = time.time()
@@ -602,6 +745,8 @@ class Uc02Nav2Follow(Node):
                 if status == "succeeded":
                     ok = True
                     detail = "FollowPath succeeded"
+                    self._keepouts = []
+                    self._clearance_level = 0
                     break
 
                 # Immediate abort (often "0 poses") at start: soft clear/retry
@@ -737,9 +882,14 @@ class Uc02Nav2Follow(Node):
         reason: str,
     ) -> tuple[bool, Optional[list[list[float]]], str]:
         self._publish_state("recovering", f"replan ({reason})")
-        # Stuck → Tier-2 escape (reverse → face follow dir → scan settle), then
-        # replan + resume FollowPath. obstacle_on_path → replan only.
+        stuck_xy = self._odom_xy
+
+        # Stuck → escalate clearance + keep-out + Tier-2 escape, then replan.
+        # obstacle_on_path with existing keep-outs keeps elevated clearance.
         if reason == "stuck":
+            self._clearance_level = min(int(self._clearance_level) + 1, 3)
+            if stuck_xy is not None:
+                self._add_keepout(stuck_xy)
             escaped = self._do_escape(orange)
             if not escaped:
                 self.get_logger().warn("escape failed — fall back to short Backup + face path")
@@ -749,73 +899,122 @@ class Uc02Nav2Follow(Node):
                     self._do_spin(yaw)
                 else:
                     self._do_spin(-self.spin_rad)
+        elif reason == "obstacle_on_path" and self._clearance_level == 0:
+            # First graze: mild escalate so next plan is not wall-hugging.
+            self._clearance_level = 1
+            if stuck_xy is not None:
+                self._add_keepout(stuck_xy)
 
-        if self._odom_xy is not None:
-            orange_now = prune_from_nearest(orange, self._odom_xy[0], self._odom_xy[1])
-        else:
-            orange_now = list(orange)
-        blocked_i = self._path_blocked(orange_now) or 0
-        rejoin_i = self._find_rejoin_index(orange_now, blocked_i)
-        goal_xy = orange_now[rejoin_i]
-        stamp = self.get_clock().now().to_msg()
-        detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
-        if detour is None:
-            # Last resort: clear local only and try a lateral nudge goal.
-            self.get_logger().warn(f"ComputePathToPose failed ({err}); clear local and retry")
-            self._clear_local_only()
-            time.sleep(0.2)
-            detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
-        if detour is None:
-            return False, None, f"replan failed: {err}"
+        scale = self._clearance_scale()
+        skip_m = self.lookahead_m * scale
+        applied = False
+        try:
+            if scale > 1.0:
+                self._apply_clearance_params(scale)
+                applied = True
 
-        detour_pts = path_msg_to_points(detour)
-        # Reject detours that are already blocked in the first meter (same
-        # Euclidean rule as monitor) so we do not publish a self-cancel path.
-        early_block = self._path_blocked(detour_pts)
-        if early_block is not None:
-            traveled = 0.0
-            for i in range(1, early_block + 1):
-                traveled += math.hypot(
-                    detour_pts[i][0] - detour_pts[i - 1][0],
-                    detour_pts[i][1] - detour_pts[i - 1][1],
+            if self._odom_xy is not None:
+                orange_now = prune_from_nearest(
+                    orange, self._odom_xy[0], self._odom_xy[1]
                 )
-            if traveled < 1.0:
-                return False, None, f"detour blocked early at idx={early_block}"
-        suffix = orange_now[rejoin_i:]
-        # Avoid duplicating the rejoin point.
-        if detour_pts and suffix:
-            if math.hypot(
-                detour_pts[-1][0] - suffix[0][0], detour_pts[-1][1] - suffix[0][1]
-            ) < 0.15:
-                suffix = suffix[1:]
-        new_exec = detour_pts + suffix
-        if len(new_exec) < 2:
-            return False, None, "replan produced <2 points"
+            else:
+                orange_now = list(orange)
+            blocked_i = self._path_blocked(orange_now) or 0
+            rejoin_i = self._find_rejoin_index(orange_now, blocked_i, min_skip_m=skip_m)
+            goal_xy = orange_now[rejoin_i]
+            stamp = self.get_clock().now().to_msg()
+            detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
+            if detour is None:
+                self.get_logger().warn(
+                    f"ComputePathToPose failed ({err}); clear + farther rejoin"
+                )
+                self._clear_local_only()
+                time.sleep(0.2)
+                rejoin_i = self._find_rejoin_index(
+                    orange_now, blocked_i, min_skip_m=skip_m * 1.5
+                )
+                goal_xy = orange_now[rejoin_i]
+                detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
+            if detour is None:
+                return False, None, f"replan failed: {err}"
 
-        stamp = self.get_clock().now().to_msg()
-        path = points_to_path(new_exec, frame_id, stamp, self.step_m)
-        self.path_pub.publish(path)
-        self._publish_event(
-            "path_replanned",
-            reason=reason,
-            lookahead_m=self.lookahead_m,
-            rejoin_i=rejoin_i,
-            n_detour=len(detour_pts),
-            n_total=len(path.poses),
-        )
-        self._publish_state(
-            "following",
-            "path_replanned",
-            event="path_replanned",
-            reason=reason,
-            lookahead_m=self.lookahead_m,
-            dense_poses=len(path.poses),
-        )
-        self.get_logger().info(
-            f"path_replanned reason={reason} detour={len(detour_pts)} "
-            f"suffix={len(suffix)} total={len(path.poses)}"
-        )
-        return True, path_msg_to_points(path), "path_replanned"
+            detour_pts = path_msg_to_points(detour)
+            hit = self._path_hits_keepout(detour_pts)
+            if hit is not None:
+                # Force a farther rejoin and try once more under same clearance.
+                self.get_logger().warn(
+                    f"detour hits keepout at idx={hit}; retry farther rejoin"
+                )
+                rejoin_i = self._find_rejoin_index(
+                    orange_now, max(blocked_i, rejoin_i), min_skip_m=skip_m * 2.0
+                )
+                goal_xy = orange_now[rejoin_i]
+                stamp = self.get_clock().now().to_msg()
+                detour, err = self._compute_path_to(goal_xy, frame_id, stamp)
+                if detour is None:
+                    return False, None, f"replan failed after keepout: {err}"
+                detour_pts = path_msg_to_points(detour)
+                hit = self._path_hits_keepout(detour_pts)
+                if hit is not None:
+                    return False, None, f"detour still in keepout at idx={hit}"
+
+            # Reject detours that are already blocked in the first meter.
+            early_block = self._path_blocked(detour_pts)
+            if early_block is not None:
+                traveled = 0.0
+                for i in range(1, early_block + 1):
+                    traveled += math.hypot(
+                        detour_pts[i][0] - detour_pts[i - 1][0],
+                        detour_pts[i][1] - detour_pts[i - 1][1],
+                    )
+                if traveled < 1.0:
+                    return False, None, f"detour blocked early at idx={early_block}"
+            suffix = orange_now[rejoin_i:]
+            if detour_pts and suffix:
+                if math.hypot(
+                    detour_pts[-1][0] - suffix[0][0], detour_pts[-1][1] - suffix[0][1]
+                ) < 0.15:
+                    suffix = suffix[1:]
+            # Drop suffix points that still sit in keep-outs.
+            while suffix and self._point_in_keepout(float(suffix[0][0]), float(suffix[0][1])):
+                suffix = suffix[1:]
+            new_exec = detour_pts + suffix
+            if len(new_exec) < 2:
+                return False, None, "replan produced <2 points"
+
+            stamp = self.get_clock().now().to_msg()
+            path = points_to_path(new_exec, frame_id, stamp, self.step_m)
+            self.path_pub.publish(path)
+            self._publish_event(
+                "path_replanned",
+                reason=reason,
+                lookahead_m=self.lookahead_m,
+                rejoin_i=rejoin_i,
+                n_detour=len(detour_pts),
+                n_total=len(path.poses),
+                clearance_level=self._clearance_level,
+                clearance_scale=scale,
+                keepouts=len(self._keepouts),
+            )
+            self._publish_state(
+                "following",
+                "path_replanned",
+                event="path_replanned",
+                reason=reason,
+                lookahead_m=self.lookahead_m,
+                dense_poses=len(path.poses),
+                clearance_level=self._clearance_level,
+            )
+            self.get_logger().info(
+                f"path_replanned reason={reason} detour={len(detour_pts)} "
+                f"suffix={len(suffix)} total={len(path.poses)} "
+                f"clearance_level={self._clearance_level} scale={scale:.2f} "
+                f"skip_m={skip_m:.2f} keepouts={len(self._keepouts)}"
+            )
+            return True, path_msg_to_points(path), "path_replanned"
+        finally:
+            if applied:
+                self._restore_clearance_params()
 
     def _compute_path_to(
         self, goal_xy: list[float], frame_id: str, stamp
