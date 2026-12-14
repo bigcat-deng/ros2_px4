@@ -259,7 +259,9 @@ velocity_smoother:
     scale_velocities: false
     feedback: "OPEN_LOOP"
     max_velocity: [0.45, 0.0, 1.6]
-    min_velocity: [-0.05, 0.0, -1.6]
+    # Must allow Backup reverse (~0.15 m/s). Was -0.05, so escape reverse
+    # crawled ~5 cm/s and always timed out before 1 body length.
+    min_velocity: [-0.25, 0.0, -1.6]
     max_accel: [2.0, 0.0, 3.5]
     max_decel: [-2.0, 0.0, -3.5]
     odom_topic: /ugv/odom
