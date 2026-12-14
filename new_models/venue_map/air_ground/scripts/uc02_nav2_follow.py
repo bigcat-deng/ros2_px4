@@ -1040,8 +1040,17 @@ class Uc02Nav2Follow(Node):
         if gh is None or not gh.accepted:
             self.get_logger().warn("Backup rejected")
             return False
-        res = self._wait_future(gh.get_result_async(), float(allow + 4))
-        status = int(getattr(res, "status", 0)) if res is not None else 0
+        res_fut = gh.get_result_async()
+        res = self._wait_future(res_fut, float(allow + 6))
+        if res is None:
+            self.get_logger().warn(f"Backup timeout dist={dist} — cancel")
+            try:
+                gh.cancel_goal_async()
+            except Exception:  # noqa: BLE001
+                pass
+            self._wait_future(res_fut, 3.0)
+            return False
+        status = int(getattr(res, "status", 0))
         if status != 4:
             self.get_logger().warn(f"Backup failed dist={dist} status={status}")
             return False
