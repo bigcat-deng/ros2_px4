@@ -87,7 +87,7 @@ from uc10_common import (  # noqa: E402
     stamp_to_float,
     status_label,
 )
-from uc10_route import build_temp_lawnmower_route  # noqa: E402
+from uc10_route import COVERAGE_COUNT, build_temp_lawnmower_route  # noqa: E402
 from wsutil import (  # noqa: E402
     OP_CLOSE,
     OP_PING,
@@ -545,7 +545,7 @@ class DispatchNode:
         self.cmd_pub.publish(msg)
         self.node.get_logger().info(
             f"C issued START mission_id={mission_id} seq={seq} route_id={route_id} "
-            "(coverage wp_id 1–25, no land, no scan)"
+            f"(coverage wp_id 1–{COVERAGE_COUNT}, no land, no scan)"
         )
         return {
             "ok": True,
@@ -826,12 +826,12 @@ class DispatchNode:
                     "frame_id": data.get("frame_id") or "map",
                     "stamp": data.get("stamp"),
                 }
-                last = bool(data.get("last_coverage")) or wid == 25
+                last = bool(data.get("last_coverage")) or wid == COVERAGE_COUNT
                 if last:
                     # Complete only on last coverage WP_REACHED; do not infer
                     # from a missing event, and do not treat this as P3.
                     self.p2_status = P2_DONE
-                    self.p2_current_wp_id = 25
+                    self.p2_current_wp_id = COVERAGE_COUNT
                     self.p2_reason = "已飞完覆盖段并就地悬停（未执行降落航点，未扫描）"
                 else:
                     self.p2_current_wp_id = wid + 1
@@ -1060,7 +1060,7 @@ class DispatchNode:
             elif self.p2_status == P2_FLYING:
                 cur = self.p2_current_wp_id
                 n = len(self.p2_reached_wp_ids)
-                reason = f"飞行中：已到 {n}/25 个覆盖航点" + (f"，当前目标 wp_id={cur}" if cur else "")
+                reason = f"飞行中：已到 {n}/{COVERAGE_COUNT} 个覆盖航点" + (f"，当前目标 wp_id={cur}" if cur else "")
         return {
             "status": self.p2_status,
             "label": p2_overall_label(self.p2_status),
@@ -1071,7 +1071,7 @@ class DispatchNode:
             "current_wp_id": self.p2_current_wp_id,
             "reached_wp_ids": list(self.p2_reached_wp_ids),
             "reached_count": len(self.p2_reached_wp_ids),
-            "coverage_count": 25,
+            "coverage_count": COVERAGE_COUNT,
             "last_wp": self.p2_last_wp,
             "aborted_pose": self.p2_aborted_pose,
             "reason": reason,
@@ -1283,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                     "current_wp_id": None,
                     "reached_wp_ids": [],
                     "reached_count": 0,
-                    "coverage_count": 25,
+                    "coverage_count": COVERAGE_COUNT,
                     "last_wp": None,
                     "aborted_pose": None,
                     "reason": "调度 ROS 节点未运行",

@@ -800,7 +800,7 @@
     if (prog) {
       if (flightProgress && flightProgress.status && flightProgress.status !== "idle") {
         const n = flightProgress.reached_count != null ? flightProgress.reached_count : 0;
-        const tot = flightProgress.coverage_count || 25;
+        const tot = flightProgress.coverage_count || 13;
         const cur = flightProgress.current_wp_id != null ? ("，当前 wp_id " + flightProgress.current_wp_id) : "";
         prog.textContent = (flightProgress.label || flightProgress.status) + " " + n + "/" + tot + cur;
       } else {

@@ -14,6 +14,10 @@ then re-FollowPath onto the orange suffix. On confirmed stuck: Tier-2 escape
 settle scan/map fuse → escalating clearance replan with keep-out → resume FollowPath). Publishes path_replanned /
 escape_attempt on /uc02/state and /ugv/map_events (sitrep toast: 尝试脱困).
 
+After the orange ref path succeeds, plans a second leg to this mission's
+final QR center (/uc07/confirmed_target or /uc10/state final_target) under
+the UAV final hover, then publishes arrived for P5.
+
 Falls back to NavigateThroughPoses when --mode through_poses.
 Never published by C; only this A-side node may drive /ugv/cmd_vel via Nav2.
 Does not publish bare /map or /cmd_vel.
@@ -219,6 +223,8 @@ class Uc02Nav2Follow(Node):
         # Escalating clearance after stuck: keep-out disks + temporary inflation.
         self._keepouts: list[tuple[float, float, float]] = []
         self._clearance_level = 0
+        self._final_target: Optional[dict[str, Any]] = None
+        self._confirmed_qr: Optional[dict[str, Any]] = None
         self._base_global_inflation = 0.28
         self._base_local_inflation = 0.35
         self._base_nav_robot_radius = 0.25
@@ -250,6 +256,16 @@ class Uc02Nav2Follow(Node):
         )
         self.create_subscription(
             String, "/uc10/state", self._on_state, volatile_qos, callback_group=self._cb
+        )
+        self.create_subscription(
+            String,
+            "/uc07/confirmed_target",
+            self._on_confirmed_qr,
+            volatile_qos,
+            callback_group=self._cb,
+        )
+        self.create_subscription(
+            String, "/uc07/detection", self._on_confirmed_qr, volatile_qos, callback_group=self._cb
         )
         self.create_subscription(
             Odometry, "/ugv/odom", self._on_odom, volatile_qos, callback_group=self._cb
@@ -375,12 +391,36 @@ class Uc02Nav2Follow(Node):
         self.get_logger().info("RELEASE_CMD received — start follow")
         self._try_start(trigger="RELEASE_CMD", mission_id=str(data.get("mission_id") or ""))
 
-    def _on_state(self, msg: String) -> None:
-        if not self.auto_if_released:
-            return
+    def _on_confirmed_qr(self, msg: String) -> None:
         try:
             data = json.loads(msg.data)
         except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict):
+            return
+        if data.get("x") is None or data.get("y") is None:
+            return
+        src = str(data.get("xy_source") or "")
+        if src in ("uav_placeholder", "none", "venue_map_prior"):
+            return
+        with self._lock:
+            self._confirmed_qr = {
+                "x": float(data["x"]),
+                "y": float(data["y"]),
+                "content": str(data.get("content") or data.get("target_id") or ""),
+                "xy_source": src or "qr",
+            }
+
+    def _on_state(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        ft = data.get("final_target")
+        if isinstance(ft, dict):
+            with self._lock:
+                self._final_target = dict(ft)
+        if not self.auto_if_released:
             return
         p3 = data.get("p3") or {}
         if str(p3.get("status") or "").lower() != "released":
@@ -794,15 +834,153 @@ class Uc02Nav2Follow(Node):
             self.get_logger().error(detail)
             ok = False
 
+        qr_extra: dict[str, Any] = {}
+        if ok:
+            qr_ok, qr_detail, qr_extra = self._run_qr_leg(frame_id)
+            if not qr_ok:
+                ok = False
+                detail = qr_detail
+            else:
+                detail = f"{detail}; {qr_detail}"
+
         with self._lock:
             self._following = False
             if not ok and trigger == "RELEASE_CMD":
                 self._followed_keys.discard(key)
         status = "arrived" if ok else "failed"
         self._publish_state(
-            status, detail, trigger=trigger, key=key, replan_count=replan_count
+            status,
+            detail,
+            trigger=trigger,
+            key=key,
+            replan_count=replan_count,
+            **qr_extra,
         )
         self.get_logger().info(f"follow done status={status} detail={detail}")
+
+    def _resolve_qr_xy(self, wait_s: float = 15.0) -> Optional[tuple[float, float, str]]:
+        """Prefer confirmed/detected QR xy; fall back to final_target preset."""
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            with self._lock:
+                conf = dict(self._confirmed_qr) if self._confirmed_qr else None
+                ft = dict(self._final_target) if self._final_target else None
+            if conf is not None:
+                return conf["x"], conf["y"], str(conf.get("xy_source") or "confirmed")
+            if ft is not None:
+                dx, dy = ft.get("detected_x"), ft.get("detected_y")
+                if dx is not None and dy is not None:
+                    return float(dx), float(dy), str(ft.get("xy_source") or "final_detected")
+            time.sleep(0.2)
+        with self._lock:
+            ft = dict(self._final_target) if self._final_target else None
+        if ft is not None:
+            px, py = ft.get("preset_x"), ft.get("preset_y")
+            if px is not None and py is not None:
+                self.get_logger().warn(
+                    "QR leg using final_target preset xy (no confirmed detection yet)"
+                )
+                return float(px), float(py), "final_preset"
+        return None
+
+    def _synthetic_orange_to_qr(self, gx: float, gy: float) -> list[list[float]]:
+        if self._odom_xy is None:
+            return [[gx, gy], [gx + 0.05, gy]]
+        x0, y0 = self._odom_xy
+        return [[x0, y0], [gx, gy]]
+
+    def _run_qr_leg(self, frame_id: str) -> tuple[bool, str, dict[str, Any]]:
+        """After orange end: replan + FollowPath to this-run QR center (UAV final)."""
+        self._publish_state("to_qr", "resolving final QR goal for second leg")
+        resolved = self._resolve_qr_xy(wait_s=20.0)
+        if resolved is None:
+            return False, "QR leg failed: no final/confirmed QR xy", {}
+        gx, gy, src = resolved
+        extra = {"qr_goal": [gx, gy], "qr_xy_source": src}
+        self.get_logger().info(f"QR leg goal=({gx:.3f},{gy:.3f}) source={src}")
+        self._publish_state(
+            "to_qr", f"planning to QR ({gx:.2f},{gy:.2f})", **extra
+        )
+
+        if self._odom_xy is not None and self._odom_yaw is not None:
+            bearing = math.atan2(gy - self._odom_xy[1], gx - self._odom_xy[0])
+            yaw_rel = wrap_pi(bearing - self._odom_yaw)
+            if abs(yaw_rel) >= 0.08:
+                self._do_spin(yaw_rel)
+            self._wait_scan_map_settle(2.0)
+
+        stamp = self.get_clock().now().to_msg()
+        detour, err = self._compute_path_to([gx, gy], frame_id, stamp)
+        if detour is None:
+            self._clear_local_only()
+            time.sleep(0.3)
+            stamp = self.get_clock().now().to_msg()
+            detour, err = self._compute_path_to([gx, gy], frame_id, stamp)
+        if detour is None:
+            if self._odom_xy is not None and math.hypot(
+                self._odom_xy[0] - gx, self._odom_xy[1] - gy
+            ) < 0.6:
+                return True, f"QR leg near QR without plan source={src}", extra
+            return False, f"QR leg plan failed: {err}", extra
+
+        exec_points = path_msg_to_points(detour)
+        stamp = self.get_clock().now().to_msg()
+        path = points_to_path(exec_points, frame_id, stamp, self.step_m)
+        exec_points = path_msg_to_points(path)
+        self.path_pub.publish(path)
+        self._publish_event(
+            "path_replanned",
+            reason="to_qr",
+            n_total=len(path.poses),
+            qr_goal=[gx, gy],
+            qr_xy_source=src,
+        )
+
+        orange_qr = self._synthetic_orange_to_qr(gx, gy)
+        replan_count = 0
+        max_replans = 6
+        while replan_count <= max_replans:
+            if self._odom_xy is not None:
+                exec_points = prune_from_nearest(
+                    exec_points, self._odom_xy[0], self._odom_xy[1]
+                )
+            if len(exec_points) < 2:
+                if self._odom_xy is not None and math.hypot(
+                    self._odom_xy[0] - gx, self._odom_xy[1] - gy
+                ) < 0.6:
+                    return True, f"QR leg arrived near QR source={src}", extra
+                return False, "QR leg exec path exhausted", extra
+            stamp = self.get_clock().now().to_msg()
+            path = points_to_path(exec_points, frame_id, stamp, self.step_m)
+            exec_points = path_msg_to_points(path)
+            self.path_pub.publish(path)
+            self._publish_state(
+                "following",
+                "FollowPath to QR center",
+                reason="to_qr",
+                **extra,
+            )
+            status, detail, reason = self._follow_with_monitor(path, exec_points)
+            if status == "succeeded":
+                return True, f"QR leg FollowPath ok source={src}", extra
+            if reason in ("obstacle_on_path", "stuck", "follow_aborted"):
+                replan_count += 1
+                if replan_count > max_replans:
+                    return False, f"QR leg replan budget exhausted ({max_replans})", extra
+                if reason == "stuck":
+                    self._do_escape(orange_qr)
+                stamp = self.get_clock().now().to_msg()
+                detour, err = self._compute_path_to([gx, gy], frame_id, stamp)
+                if detour is None:
+                    self._clear_local_only()
+                    time.sleep(0.2)
+                    detour, err = self._compute_path_to([gx, gy], frame_id, stamp)
+                if detour is None:
+                    return False, f"QR leg replan failed: {err}", extra
+                exec_points = path_msg_to_points(detour)
+                continue
+            return False, f"QR leg failed: {detail}", extra
+        return False, "QR leg failed", extra
 
     def _follow_with_monitor(
         self, path: Path, exec_points: list[list[float]]

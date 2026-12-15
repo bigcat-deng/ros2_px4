@@ -999,7 +999,7 @@ class SitrepNode:
                 "current_wp_id": p2.get("current_wp_id"),
                 "reached_wp_ids": list(p2.get("reached_wp_ids") or []),
                 "reached_count": int(p2.get("reached_count") or 0),
-                "coverage_count": int(p2.get("coverage_count") or 25),
+                "coverage_count": int(p2.get("coverage_count") or 13),
                 "reason": p2.get("reason") or "",
                 "last_wp": p2.get("last_wp"),
                 "mission_id": p2.get("mission_id") or "",
