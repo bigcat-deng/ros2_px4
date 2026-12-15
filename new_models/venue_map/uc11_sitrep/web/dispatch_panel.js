@@ -147,7 +147,7 @@
     };
     const bits = [];
     if (block.reached_count != null) {
-      bits.push("进度 " + block.reached_count + "/" + (block.coverage_count || 25));
+      bits.push("进度 " + block.reached_count + "/" + (block.coverage_count || 13));
     }
     if (block.current_wp_id != null) bits.push("当前 wp_id " + block.current_wp_id);
     if (block.elapsed_s != null) bits.push("耗时 " + Number(block.elapsed_s).toFixed(1) + " s");

@@ -90,7 +90,7 @@
             <div><dt>位姿 (map)</dt><dd data-pose>—</dd></div>
             <div><dt>新鲜度</dt><dd data-age>—</dd></div>
             <div><dt>轨迹</dt><dd data-trail>尚未记录</dd></div>
-            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 意图；品红实线 = 当前执行路径（含重规划）。底图优先 <code>/ugv/map_fused</code>。补全/重规划有顶部提示。跟线中 0.5 Hz 卡住 → <code>STUCK</code> 红闪。</p>
+            <p class="hint" style="margin-top:0.4rem">青绿实线 = 实际行驶（/ugv/odom）；橙虚线 = P3 意图；品红实线 = 当前执行路径（含重规划）。底图优先 <code>/ugv/map_fused</code>。补全/重规划/脱困有顶部提示（卡住时「尝试脱困」）。跟线中 0.5 Hz 卡住 → <code>STUCK</code> 红闪。</p>
             <div><dt>丢弃帧</dt><dd data-dropped>0</dd></div>
           </dl>
           <p class="trail-actions">

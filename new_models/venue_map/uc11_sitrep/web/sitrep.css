@@ -148,6 +148,35 @@ main {
 }
 .final-target-banner.empty .ft-content { color: var(--muted); font-weight: 500; }
 
+.nav-toast {
+  flex: 0 0 auto;
+  margin: 0 0 8px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid #2a6a5a;
+  background: linear-gradient(90deg, #0f2a24 0%, #1a2130 100%);
+  color: #9eebc8;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  animation: nav-toast-in 0.25s ease-out;
+}
+.nav-toast[hidden] { display: none !important; }
+.nav-toast.replan {
+  border-color: #6a3a6a;
+  background: linear-gradient(90deg, #2a1230 0%, #1a2130 100%);
+  color: #e8b0e8;
+}
+.nav-toast.escape {
+  border-color: #8a5a20;
+  background: linear-gradient(90deg, #3a2410 0%, #1a2130 100%);
+  color: #f0c878;
+}
+@keyframes nav-toast-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 .map-toolbar {
   flex: 0 0 auto;
   display: flex;

@@ -4,10 +4,10 @@
 Node: /uc10_fly_b
 
 On START (from /uc10/cmd, published by C): arm, take off to ~5 m, fly the
-already-published temporary lawnmower coverage waypoints wp_id 1–25,
+already-published temporary lawnmower coverage waypoints wp_id 1–13,
 then fly to the *search-detected* map pose of the locked final QR
 content (from /uc07, not known_targets priors), refine-align over the
-sticker, and hover. Does not execute the land waypoint (wp_id 26),
+sticker, and hover. Does not execute the land waypoint (after coverage),
 does not disarm, does not land, and does not start P3. After align,
 WP_REACHED(last_coverage=true) triggers uc08 map fuse. Coverage WPs
 still dwell SCAN_DWELL_S for hover-style per-wp scans.
@@ -15,7 +15,7 @@ still dwell SCAN_DWELL_S for hover-style per-wp scans.
 On ABORT: stop following the route and hover at the current position.
 Does not fly to the land pad, does not return-to-pad.
 Climb/takeoff has no duration timeout: keep climbing until cruise
-altitude is reached, then continue wp_id 1–25.
+altitude is reached, then continue coverage hover waypoints.
 
 Frame lock (must): waypoints are Gazebo world ENU (frame_id=map).
 PX4 local ENU is zeroed at pad 1. world = px4 + frame_off; setpoints
@@ -103,7 +103,7 @@ SAFE_Z_MIN_AIR = 4.50
 GZ_TOPIC = "/world/venue_25/pose/info"
 MODEL_NAME = "x500_depth_lidar_down_0"
 # Estimated coverage: pad→wp1 ≈ 32 m, then 24×6.25 m at 0.5 m/s
-# + ~0.8 s settle + SCAN_DWELL_S×25 ≈ 9–11 min. Do not abandon mid-flight.
+# + ~0.8 s settle + SCAN_DWELL_S×13 ≈ 5–7 min. Do not abandon mid-flight.
 
 
 def enu_to_ned(x, y, z):
@@ -122,7 +122,7 @@ def coverage_waypoints(route: dict[str, Any]) -> list[dict[str, Any]]:
             wid = int(wp.get("wp_id"))
         except (TypeError, ValueError):
             continue
-        if 1 <= wid <= 25:
+        if 1 <= wid <= 13:
             out.append(wp)
     out.sort(key=lambda w: int(w["wp_id"]))
     return out
@@ -198,10 +198,10 @@ class FlyB(Node):
         self.timer = self.create_timer(1.0 / RATE_HZ, self._tick)
         self.get_logger().info(
             "uc10_fly_b ready (idle). Will arm/take off only after START. "
-            "Coverage wp_id 1–25; then approach+align locked QR from /uc07. "
+            "Coverage wp_id 1–13 (3-2-3-2-3); then approach+align locked QR from /uc07. "
             f"After settle: SCAN_DWELL_S={SCAN_DWELL_S:g}s (hover-style uc08 scan). "
             "last_coverage WP_REACHED triggers uc08_map_fuse. "
-            f"ETA after takeoff ≈ 9–11 min at 0.5 m/s + {SCAN_DWELL_S:g}s×25 dwell."
+            f"ETA after takeoff ≈ 5–7 min at 0.5 m/s + {SCAN_DWELL_S:g}s×13 dwell."
         )
 
     def _on_local(self, msg):
@@ -222,7 +222,7 @@ class FlyB(Node):
         rid = data.get("route_id") or ""
         self.get_logger().info(
             f"latched route {rid} coverage={len(self.coverage)} "
-            f"(will skip land wp_id 26)"
+            f"(will skip land waypoint)"
         )
 
     def _on_cmd(self, msg: String):
@@ -446,7 +446,7 @@ class FlyB(Node):
         # Accept START from IDLE, or from HOVER / ABORT_HOVER after a later
         # dispatch restart (implementation: the node itself may re-fly; the
         # HTTP/UI side keeps takeoff disabled after done/abort).
-        if not self.route or len(self.coverage) < 25:
+        if not self.route or len(self.coverage) < 13:
             # Route may still be latched shortly after a late subscribe.
             self.get_logger().warn("START received but coverage route not ready; waiting in WAIT_ROUTE")
         self.mission_id = str(data.get("mission_id") or "")
@@ -586,9 +586,9 @@ class FlyB(Node):
                     self.get_logger().error(f"timeout waiting for Gazebo pose ({err})")
                     self.phase = "IDLE"
                 return
-            if not self.coverage or len(self.coverage) < 25:
+            if not self.coverage or len(self.coverage) < 13:
                 if now - self.t0 > 8.0:
-                    self.get_logger().error("START but no 25-point coverage route latched")
+                    self.get_logger().error("START but no 13-point coverage route latched")
                     self.phase = "IDLE"
                 return
             x, y, z = self.pos_enu()
@@ -920,7 +920,7 @@ class FlyB(Node):
                 f"Final QR hover content={self._final_content} "
                 f"detect=({det.get('x')},{det.get('y')}) "
                 f"xy_source={det.get('xy_source')}; map/UGV handoff may proceed. "
-                "Will not fly land wp_id 26, will not disarm."
+                "Will not fly land waypoint, will not disarm."
             )
             return
 
@@ -954,7 +954,7 @@ class FlyB(Node):
             wid = int(self.coverage[self.wp_index]["wp_id"])
             self.get_logger().info(
                 f"Coverage complete at wp_id={wid} after dwell. "
-                "Hover in place; will not fly land wp_id 26."
+                "Hover in place; will not fly land waypoint."
             )
             return
         self.wp_index += 1

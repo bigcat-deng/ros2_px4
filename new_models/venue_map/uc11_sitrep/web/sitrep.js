@@ -437,6 +437,7 @@
     el.textContent = text;
     el.hidden = false;
     el.classList.toggle("replan", kind === "path_replanned");
+    el.classList.toggle("escape", kind === "escape_attempt");
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.hidden = true;
@@ -459,6 +460,8 @@
       } else if (t === "path_replanned") {
         showNavToast("路径已重规划", "path_replanned");
         followPathFlashUntil = performance.now() + 4000;
+      } else if (t === "escape_attempt") {
+        showNavToast("尝试脱困", "escape_attempt");
       }
     });
   }
@@ -797,7 +800,7 @@
     if (prog) {
       if (flightProgress && flightProgress.status && flightProgress.status !== "idle") {
         const n = flightProgress.reached_count != null ? flightProgress.reached_count : 0;
-        const tot = flightProgress.coverage_count || 25;
+        const tot = flightProgress.coverage_count || 13;
         const cur = flightProgress.current_wp_id != null ? ("，当前 wp_id " + flightProgress.current_wp_id) : "";
         prog.textContent = (flightProgress.label || flightProgress.status) + " " + n + "/" + tot + cur;
       } else {
